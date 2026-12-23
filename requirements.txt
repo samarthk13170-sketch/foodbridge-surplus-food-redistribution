@@ -1,9 +1,29 @@
-streamlit
-supabase
-pandas
-numpy
-plotly
-folium
-streamlit-folium
-geopy
-python-dotenv
+# Web application
+streamlit>=1.40
+
+# Database (Neon PostgreSQL)
+SQLAlchemy>=2.0
+psycopg[binary]>=3.2
+
+# Data processing and charts
+pandas>=2.2
+numpy>=1.26
+plotly>=5.24
+
+# Maps and location
+folium>=0.17
+streamlit-folium>=0.20
+geopy>=2.4
+
+# Machine learning (later stage)
+scikit-learn>=1.5
+
+# Security and image handling
+bcrypt>=4.2
+Pillow>=10.4
+
+# Configuration
+python-dotenv>=1.0
+
+# Tests (development)
+pytest>=8.3

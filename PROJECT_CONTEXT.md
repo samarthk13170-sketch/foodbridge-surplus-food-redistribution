@@ -1,0 +1,467 @@
+# FoodBridge - Project Context
+
+Last updated: 2026-12-23
+Repository: https://github.com/samarthk13170-sketch/foodbridge-surplus-food-redistribution
+Branch: main
+Live app URL: not deployed yet
+Cloud database: Neon PostgreSQL 17, project `foodbridge` (id `late-breeze-18067215`, region `aws-us-east-1`). Schema applied and verified on 2026-12-23. Connection URL is stored only in local `.env` (not in Git).
+
+This file tracks completed work, architecture, database design, known issues and
+the next steps. Update it at the end of every development stage.
+
+---
+
+## 1. Project goal
+
+FoodBridge is a cloud-hosted platform that connects food donors (restaurants,
+hotels, event organizers and others) with verified NGOs. Donors list surplus
+food with quantity, storage, handling and time limits. NGOs receive nearby
+recommendations and can accept part or all of a donation. Administrators verify
+NGOs, manage users and monitor redistribution.
+
+Food safety note: FoodBridge helps coordinate food donations. It does **not**
+certify that food is safe. The app shows storage, handling and time data and
+warns about expired or unsuitable donations.
+
+---
+
+## 2. Current repository status (inspected 2026-12-23)
+
+Files tracked by Git before this stage:
+
+- `.gitignore`
+- `README.md`
+- `app.py` - static Streamlit welcome page only
+- `requirements.txt`
+
+Local items found during review:
+
+- `requirements.txt` had an uncommitted `openai` line. Removed in Stage 1
+  because FoodBridge uses free and open-source tools only.
+- `services/freebuff_ai.py` is untracked and uses the Freebuff API. It is not
+  part of FoodBridge. It was left untouched. **Do not commit it.**
+- `.env` exists locally and contains Freebuff keys. It is ignored by Git.
+  Values were not printed or copied anywhere.
+- Git status before this stage: branch `main`, commit `9f2c39d`
+  ("Created initial FoodBridge project structure"), working tree had the
+  uncommitted changes above.
+- Empty folders from the starter structure: `algorithms/`, `assets/`,
+  `database/`, `pages/`, `tests/`, `utils/`.
+
+Local environment:
+
+- Windows 11, VS Code, Git Bash.
+- Local Python is 3.14.2. Streamlit Community Cloud defaults to Python 3.12.
+  Prefer Python 3.12 or 3.13 for a local virtual environment. If only 3.14 is
+  installed and a package fails to install, install Python 3.12.
+- No local PostgreSQL or Docker. The schema is applied directly to Neon.
+
+---
+
+## 3. Confirmed technology stack
+
+| Layer | Tool | Notes |
+|---|---|---|
+| Frontend | Streamlit | Multipage app with role-based navigation (later stage) |
+| Backend | Python | Services and algorithms live in the same Streamlit app |
+| Database | Neon PostgreSQL | Serverless Postgres, pooled connection string |
+| DB access | SQLAlchemy 2.x + psycopg 3 | `postgresql+psycopg://` URL |
+| Data processing | pandas, NumPy | Analytics and exports |
+| Charts | Plotly | Interactive analytics charts |
+| Location | geopy + custom Haversine | Distance between donor and NGO |
+| Maps | Folium + streamlit-folium | Interactive pickup/NGO maps |
+| ML | scikit-learn | Optional feasibility model after enough real data |
+| Passwords | bcrypt | Secure one-way password hashing |
+| Images | Pillow | Resize/compress before saving to the database |
+| Config | python-dotenv + Streamlit secrets | `.env` local, Secrets on Cloud |
+| Hosting | Streamlit Community Cloud | Free, deploys from GitHub |
+| Version control | Git + GitHub | `main` branch auto-deploys |
+
+Removed from `requirements.txt`: `openai` (paid API, not needed) and `supabase`
+(not used because Neon + SQLAlchemy is the database layer).
+
+---
+
+## 4. Cloud architecture
+
+```mermaid
+flowchart LR
+    B[User browser] -->|HTTPS| S[Streamlit Community Cloud<br/>app.py + pages/ + services/]
+    G[GitHub main branch] -->|auto deploy on push| S
+    S -->|SQLAlchemy + psycopg 3<br/>TLS, pooled connection| N[(Neon PostgreSQL<br/>8 tables)]
+    S -->|reads at runtime| K[Streamlit secrets]
+```
+
+- Production has no dependency on the laptop. The laptop is used to edit code,
+  run Git commands and (optionally) run setup scripts that connect to Neon.
+- Streamlit Community Cloud runs the frontend and backend together. There is no
+  separate API server to host or pay for.
+- The app reads `DATABASE_URL` from Streamlit secrets in the cloud and from
+  `.env` locally. Both are ignored by Git.
+- Uploaded food images are resized to fit 1024 px, compressed with Pillow and
+  stored in `donations.image_data` (max 512 KB per image). This keeps the
+  project on one free service and needs no extra storage account. If storage
+  grows close to the 1 GB Neon limit, move images to object storage later.
+- Streamlit Community Cloud has no built-in cron on the free tier. Expired
+  donations are marked by a lazy expiry sweep when pages load, and by an admin
+  button.
+
+---
+
+## 5. Free services: choice and limits
+
+### Chosen: Neon Free (PostgreSQL)
+
+Checked in December 2026 from Neon's pricing and FAQ pages.
+
+| Limit | Neon Free |
+|---|---|
+| Price | $0, no credit card |
+| Postgres storage | 1 GB per project (20 GB across all projects) |
+| Compute | 100 CU-hours per project per month |
+| Idle behaviour | Compute sleeps after 5 minutes; wakes on the next query (no manual restore) |
+| Inactivity pause | None |
+| Projects | 100 |
+| Branches | 10 per project |
+| Network transfer | 5 GB per project per month |
+| Point-in-time restore | 6 hours |
+| Connection pooling | Built-in PgBouncer pooler (`-pooler` host) |
+| TLS | Required (`sslmode=require`) |
+
+Why Neon over Supabase: more database storage (1 GB vs 500 MB), more projects,
+and no 7-day inactivity pause. For a hackathon demo that may be unused for days,
+Neon wakes automatically on the next query.
+
+### Supabase Free (alternative, not chosen)
+
+- $0, 500 MB database, shared CPU / 500 MB RAM, 2 active projects.
+- Free projects are **paused after 7 days of inactivity** and must be resumed
+  manually.
+- Good choice only if the project later needs Supabase Auth, Storage or Realtime.
+
+### Streamlit Community Cloud Free (hosting)
+
+- Free for public apps; one private app at a time.
+- Default Python version: 3.12. Other supported versions can be selected in
+  "Advanced settings" at deploy time.
+- App sleeps after 12 hours without traffic. Any visitor can wake it.
+- Memory up to about 2.7 GB, up to 2 CPU cores (shared).
+- Hosting region is the United States only. No custom domain; URL is
+  `*.streamlit.app`.
+- Secrets are set in App settings > Secrets and are not shown in the repository.
+- When a free-tier limit is reached, options: reduce data/images, use Supabase
+  (accepting the pause), or move to another free host such as Render. No paid
+  upgrade is required for the hackathon scope.
+
+---
+
+## 6. Database design
+
+Full SQL: `database/schema.sql`
+Apply with: `python database/init_db.py`
+
+### ER diagram
+
+```mermaid
+erDiagram
+    users ||--o| donor_profiles : "has"
+    users ||--o| ngo_profiles : "has"
+    users ||--o{ donations : "posts"
+    users ||--o{ allocations : "receives"
+    donations ||--o{ allocations : "split into"
+    donations ||--o{ donation_rejections : "declined through"
+    users ||--o{ donation_rejections : "declines"
+    users ||--o{ notifications : "gets"
+    donations ||--o{ notifications : "about"
+    allocations ||--o{ notifications : "about"
+    donations ||--o{ status_history : "history"
+    allocations ||--o{ status_history : "history"
+    users ||--o{ status_history : "changes or subject"
+```
+
+### Tables (8)
+
+1. **users** - email (case-insensitive unique), password_hash, full_name, phone,
+   role (`donor`, `ngo`, `admin`), is_active, last_login_at, timestamps.
+2. **donor_profiles** - one per donor (`user_id` PK/FK), organization_name,
+   donor_type, contact_person, address, city, state, pincode, latitude,
+   longitude, timestamps.
+3. **ngo_profiles** - one per NGO (`user_id` PK/FK), organization_name,
+   registration_number (unique), contact_person, address, city, state, pincode,
+   latitude, longitude, service_area_km (1-200), daily_capacity_portions (> 0),
+   is_accepting, verification_status (`pending`, `verified`, `rejected`),
+   verification_details, verification_notes, verified_by, verified_at, timestamps.
+4. **donations** - donor_id, food_name, description, category, food_type,
+   quantity_total, quantity_remaining, unit, portions_total, preparation_time,
+   last_consumption_time, pickup_address, pickup_latitude, pickup_longitude,
+   contact_name, contact_phone, storage_instructions, handling_instructions,
+   image_data (BYTEA, max 512 KB), image_mime_type, image_original_name,
+   status, cancellation_reason, timestamps.
+5. **allocations** - donation_id, ngo_id, quantity, portions, status,
+   pickup_scheduled_at, pickup_completed_at, distributed_at, accepted_at,
+   cancelled_at, cancellation_reason, timestamps.
+6. **donation_rejections** - donation_id, ngo_id, reason, created_at.
+   Unique per (donation_id, ngo_id). Hidden from recommendations for that NGO.
+7. **notifications** - user_id, title, message, notification_type, donation_id,
+   allocation_id, is_read, read_at, created_at.
+8. **status_history** - entity_type (`donation`, `allocation`,
+   `ngo_verification`, `user`), donation_id, allocation_id, user_id (subject
+   user), previous_status, new_status, changed_by (actor), note, created_at.
+
+### Enumerated values (enforced by CHECK constraints)
+
+- `users.role`: `donor`, `ngo`, `admin`
+- `ngo_profiles.verification_status`: `pending`, `verified`, `rejected`
+- `donations.category`: `cooked_meals`, `bakery`, `fruits_vegetables`, `dairy`,
+  `packaged_food`, `beverages`, `other`
+- `donations.food_type`: `vegetarian`, `non_vegetarian`
+- `donations.unit`: `portions`, `kg`, `litres`, `packets`, `boxes`, `other`
+- `donations.status`: `available`, `partially_allocated`, `fully_allocated`,
+  `distributed`, `expired`, `cancelled`
+- `allocations.status`: `accepted`, `pickup_scheduled`, `collected`,
+  `distributed`, `cancelled`, `expired`
+- `notifications.notification_type`: `info`, `donation`, `allocation`,
+  `pickup`, `verification`, `expiry`, `system`
+
+### Important design rules
+
+- **Listed vs remaining quantity:** `quantity_total` is the original amount and
+  never decreases. `quantity_remaining` is the amount still free for new
+  allocations. This lets analytics report "listed" correctly.
+- **Units and portions:** donors enter quantity + unit. `portions_total` is the
+  estimated number of meal portions. NGO capacity is in meal portions. When
+  the unit is `portions`, the database forces `portions_total = quantity_total`.
+  Each allocation stores its own `portions` snapshot so NGO capacity use can be
+  summed without unit confusion.
+- **Partial allocation:** one donation can have many allocation rows. Active
+  allocation statuses (`accepted`, `pickup_scheduled`, `collected`,
+  `distributed`) hold quantity.
+- **Over-allocation protection:** two layers.
+  1. The application locks the donation row (`SELECT ... FOR UPDATE`), checks
+     `quantity_remaining`, inserts the allocation, and updates
+     `quantity_remaining` and donation status in one transaction.
+  2. A database trigger locks the donation row and rejects any allocation that
+     would make active allocations exceed `quantity_total`.
+- **Unique active claim:** one NGO cannot have two active allocations on the
+  same donation at the same time (partial unique index).
+- **NGO capacity use:** sum of `allocations.portions` for that NGO where status
+  is `accepted` or `pickup_scheduled`. Available capacity =
+  `daily_capacity_portions` - open allocated portions. `is_accepting = FALSE`
+  also excludes the NGO from matching.
+- **NGO availability for matching:** verification_status = `verified`,
+  is_accepting = TRUE, account is_active = TRUE, and remaining capacity > 0.
+- **Pickup schedule:** must be after the current time and before the donation's
+  `last_consumption_time` (validated in the application).
+- **Expiry:** a lazy sweep marks open donations past `last_consumption_time` as
+  `expired`, and open allocations past expiry as `expired` (releasing quantity).
+  The UI also warns before expiry.
+- **Deletion:** donations and allocations are never deleted. Users are
+  deactivated with `is_active = FALSE`; deleting a user with donations or
+  allocations is blocked by `ON DELETE RESTRICT`.
+- **Images:** stored in the database only after resize/compression. Allowed
+  MIME types: JPEG, PNG, WebP. Max 512,000 bytes enforced by a CHECK constraint.
+- **Passwords:** bcrypt hashes only. Plain passwords are never stored or logged.
+- **Timestamps:** all use `TIMESTAMPTZ`. `updated_at` is maintained by triggers.
+
+### Status rules (to implement in services)
+
+Donation status:
+- `available`: no active allocated quantity, remaining > 0.
+- `partially_allocated`: some active allocation, remaining > 0.
+- `fully_allocated`: remaining = 0, not all active allocations distributed.
+- `distributed`: remaining = 0 and every non-cancelled allocation is
+  `distributed`.
+- `expired`: past `last_consumption_time` with remaining quantity or open
+  allocations.
+- `cancelled`: cancelled by donor or admin.
+
+Allocation status:
+- Created as `accepted` when an NGO accepts a quantity.
+- `accepted` -> `pickup_scheduled` (sets `pickup_scheduled_at`).
+- `pickup_scheduled` -> `collected` (sets `pickup_completed_at`).
+- `collected` -> `distributed` (sets `distributed_at`).
+- `accepted` / `pickup_scheduled` -> `cancelled` (sets `cancelled_at`, reason,
+  and returns quantity to the donation).
+- `accepted` / `pickup_scheduled` -> `expired` (system sweep, returns quantity).
+
+### Analytics metric definitions
+
+- **Total food listed:** sum of `donations.quantity_total` for all donations in
+  the period (all statuses; cancelled/expired were still listed).
+- **Total food collected:** sum of `allocations.quantity` where status is
+  `collected` or `distributed`. Not read from donation status directly.
+- **Total food distributed:** sum of `allocations.quantity` where status is
+  `distributed`.
+- **Successful distributions:** count of allocations with status `distributed`.
+- **Number of donors:** count of active users with role `donor`.
+- **Number of verified NGOs:** count of `ngo_profiles` with
+  `verification_status = 'verified'` (joined to active users).
+- **Donation status analysis:** counts grouped by `donations.status`.
+
+Units are shown with each metric. If a period has mixed units, show a per-unit
+breakdown instead of adding kg to portions.
+
+### Matching algorithm plan (Stage 5)
+
+Rule-based score, normalized to 0-100:
+- Distance score (40%): lower Haversine distance is better. NGOs beyond
+  `service_area_km` are excluded.
+- Urgency score (40%): higher when `last_consumption_time` is closer.
+- Capacity score (20%): based on remaining daily capacity vs food still needed.
+- Feasibility filter: exclude NGOs that cannot collect before
+  `last_consumption_time`, are not verified, are not accepting, or have no
+  remaining capacity.
+- Travel-time feasibility uses distance and a configurable average speed.
+
+Rule-based recommendation is kept separate from any trained model. A
+scikit-learn model (for example, logistic regression predicting completion
+probability from historical allocations) is optional later, only after enough
+real records exist, and must be labelled as a trained model in the UI.
+
+---
+
+## 7. Development roadmap
+
+| Stage | Scope | Related steps | Status |
+|---|---|---|---|
+| 0 | Inspect repository, choose architecture and database design | Steps 1-2 | Done (2026-12-23) |
+| 1 | Cloud database setup: schema SQL, connection layer, setup script, secrets templates | Steps 3-4 | Done (2026-12-23): Neon project `foodbridge` created, schema applied, all 8 tables verified |
+| 2 | Authentication, registration, login, roles, password hashing, admin seed, NGO verification submission | Step 5 | Done (2026-12-23) |
+| 3 | Role-based dashboards, navigation, profile pages | Step 6 | Pending |
+| 4 | Donation posting, image upload, my donations, donor status tracking, expiry sweep | Step 7 | Pending |
+| 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Pending |
+| 6 | Pickup scheduling, NGO/admin status updates, notifications, status history, admin management | Steps 10-11 | Pending |
+| 7 | Analytics dashboard, maps, CSV export, UI/UX polish, full test pass | Steps 11-13 | Pending |
+| 8 | Streamlit Cloud deployment, README, architecture docs, presentation material | Steps 14-15 | Pending |
+
+Tests are written with each stage (not only at the end). The final test pass in
+Stage 7 covers auth, donations, matching, allocation and analytics.
+
+---
+
+## 8. Stage log
+
+### Stage 2 - Authentication, registration and NGO verification submission (2026-12-23)
+
+Created:
+- `database/models.py` - SQLAlchemy ORM models for all 8 tables (map only;
+  tables are still created by `database/schema.sql`).
+- `services/__init__.py`, `services/auth_service.py` - bcrypt password hashing,
+  input validation, donor and NGO registration, login, profile creation.
+- `database/seed.py` - creates the admin account from `ADMIN_EMAIL`,
+  `ADMIN_FULL_NAME`, `ADMIN_PASSWORD`; safe to run again (does not reset the
+  existing password); never prints the password.
+- `utils/session.py` - Streamlit session helpers (`sign_in`, `sign_out`,
+  `get_signed_in_user`, `has_role`, `role_label`).
+- `tests/conftest.py`, `tests/test_auth_service.py`, `tests/test_seed.py`,
+  `tests/test_app.py` - service, seed and headless Streamlit UI tests.
+
+Modified:
+- `app.py` - replaced the static welcome page with:
+  - Log in form (email + password).
+  - Register as donor form (account, organization, location).
+  - Register as NGO form (account, organization, location, service area,
+    daily capacity, verification details).
+  - Role-aware landing screen: donor active message, NGO verification status
+    (`pending`, `verified`, `rejected`), admin active message, log out button.
+- Local `.env` - added `ADMIN_EMAIL`, `ADMIN_FULL_NAME`, `ADMIN_PASSWORD`
+  (random password, never printed in chat). Values are not committed.
+
+Rules implemented:
+- Passwords: minimum 8 characters, at least one letter and one number, maximum
+  72 bytes. Stored only as bcrypt hashes (cost 12).
+- Emails: trimmed and lower-case; unique case-insensitively.
+- Donor registration: role `donor`, one `donor_profiles` row, one `status_history`
+  row (`entity_type = 'user'`, `new_status = 'active'`).
+- NGO registration: role `ngo`, one `ngo_profiles` row with
+  `verification_status = 'pending'`, one `status_history` row
+  (`entity_type = 'ngo_verification'`, `new_status = 'pending'`), and one
+  `notifications` row of type `verification`.
+- Registration numbers are stored upper-case and are unique.
+- Login: wrong email or password gives the same message; inactive accounts are
+  blocked; `last_login_at` is updated on success.
+- Session state stores only the user id, never the password.
+
+Database state:
+- Admin account seeded: `admin@foodbridge.app` (id 19). The password is in
+  local `.env` as `ADMIN_PASSWORD` and was not printed.
+- Tests clean up their own `fb_test_*` accounts. The test runs passed:
+  core service/seed suite 41 passed after fixes, then the fixed tests and the
+  5 headless UI tests passed; one earlier failure was a dropped Neon
+  connection during first connect and passed on retry.
+
+Not done in Stage 2 (planned for later stages):
+- Admin UI to approve or reject NGOs (Stage 6).
+- Role dashboards and profile pages (Stage 3).
+- Password reset or change-password flow.
+
+---
+
+### Stage 1 - Cloud database foundation (2026-12-23)
+
+Created:
+- `database/schema.sql` - 8 tables, constraints, indexes, triggers.
+- `database/db.py` - SQLAlchemy engine, session helper, connection check.
+- `database/init_db.py` - applies `schema.sql` and verifies the tables.
+- `database/__init__.py`, `utils/__init__.py`
+- `utils/config.py` - reads Streamlit secrets or `.env`, normalizes DB URL.
+- `.env.example` - local configuration template.
+- `.streamlit/secrets.toml.example` - cloud secrets template.
+- `PROJECT_CONTEXT.md` - this file.
+
+Modified:
+- `requirements.txt` - added SQLAlchemy, psycopg, scikit-learn, bcrypt, Pillow,
+  pytest; removed `openai`; removed `supabase`.
+
+Database setup on 2026-12-23:
+- Installed Neon CLI (`neonctl` 9.23.0) and signed in through browser OAuth.
+- Created Neon project `foodbridge` (id `late-breeze-18067215`) in
+  `aws-us-east-1`, PostgreSQL 17, database `neondb`, Free plan.
+- Saved the pooled connection string as `DATABASE_URL` in local `.env`
+  (`sslmode=require`; `channel_binding` removed). Existing `.env` lines kept.
+- `.env` is ignored by Git (`.gitignore` line 153).
+- Ran `.venv/Scripts/python.exe database/init_db.py` against Neon:
+  `Connected to database 'neondb' as 'neondb_owner'.`
+  `Tables found: allocations, donation_rejections, donations, donor_profiles, ngo_profiles, notifications, status_history, users`
+  `FoodBridge schema is ready.`
+- Verified the app connection helper:
+  `database.db.check_connection()` returned database `neondb`, user
+  `neondb_owner`, PostgreSQL 17.12.
+- Local `.venv` uses Anaconda Python 3.14.6 with `--system-site-packages`
+  (SQLAlchemy 2.0.51, python-dotenv) plus `psycopg[binary]` 3.3.10.
+
+Not yet done:
+- `DATABASE_URL` and the `ADMIN_*` keys still need to be added to Streamlit
+  secrets when deploying (do not put them in the repository).
+- Stage 3 has not started; wait for user confirmation.
+
+---
+
+## 9. Known issues and notes
+
+- The schema has been executed and verified on live Neon (PostgreSQL 17.12,
+  all 8 tables). No local PostgreSQL or Docker is installed.
+- The Python connection layer has been tested locally against Neon with
+  `database/init_db.py` and `database.db.check_connection()`. Other modules
+  still need import tests after `pip install -r requirements.txt`.
+- `neonctl` 9.23.0 is installed globally and signed in (profile `DEFAULT`).
+- Network is slow; npm and pip fetches may need retries.
+- Local Python 3.14 vs Streamlit Cloud default 3.12: create the local virtual
+  environment with 3.12 or 3.13 if possible for the same behaviour as the cloud.
+- `services/freebuff_ai.py` is untracked and unrelated. Do not add it to Git.
+- `.env` contains unrelated Freebuff keys and the Neon `DATABASE_URL`.
+  Never print, commit or paste its value. If Neon rejects
+  `channel_binding=require`, keep it removed and keep `sslmode=require`.
+
+---
+
+## 10. Next step
+
+1. Review and commit Stage 1 and Stage 2 files (do not commit `.env`, `.venv`
+   or `services/freebuff_ai.py`). Suggested commit:
+   `git add requirements.txt PROJECT_CONTEXT.md app.py database/ services/ utils/ tests/ .env.example .streamlit/secrets.toml.example`
+   then `git commit -m "Added authentication, registration and admin seed"`.
+2. Push only when the user asks.
+3. Add `DATABASE_URL` and the `ADMIN_*` keys to Streamlit secrets on deploy.
+4. Start Stage 3 (role dashboards, navigation, profile pages) only after user
+   confirmation.
