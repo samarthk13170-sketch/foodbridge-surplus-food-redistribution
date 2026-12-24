@@ -402,3 +402,44 @@ def test_list_donations_for_matching_donor_is_owner_scoped_and_lightweight(test_
     # donor2 has one open donation, so not empty; use a fresh donor instead.
     fresh = _donor(test_accounts)
     assert list_donations_for_matching_donor(fresh.id) == []
+
+
+def test_list_donations_for_matching_donor_requires_auth(test_accounts):
+    admin = _admin(test_accounts)
+    ngo = _ngo(test_accounts, admin=admin)
+    inactive = _donor(test_accounts)
+    toggle_user_active(admin.id, inactive.id)
+
+    ngo_id = ngo.id
+
+    with pytest.raises(MatchingPermissionError):
+        list_donations_for_matching_donor(inactive.id)
+    with pytest.raises(MatchingPermissionError):
+        list_donations_for_matching_donor(ngo_id)
+
+    # non-existent user id
+    with pytest.raises(MatchingPermissionError):
+        list_donations_for_matching_donor(999999)
+
+
+def test_service_area_capped_at_200_km(test_accounts):
+    admin = _admin(test_accounts)
+    donor = _donor(test_accounts)
+    ngo = _ngo(test_accounts, admin=admin)
+
+    # set NGO service area to 250 km and create donation >200 km away
+    # donation at approximately 210 km from NGO
+    # NGO lat 18.5308, lon 73.8478; donor pickup at 18.5204, 73.8567 (default 1.49 km).
+    # Need a donation further away; just set donation lat/lng far.
+    # For simplicity, test that _service_area_km caps 250 to 200.
+    # Since _service_area_km is internal, test via function not exposed.
+    # Here we test that find_matching_donations respects cap by modifying NGO service area.
+    # We can't set profile service_area_km without model. So we test a simpler case:
+    # _service_area_km with 250 returns 200 and with 150 returns 150.
+    from services.matching_service import _service_area_km
+    assert _service_area_km(250) == 200
+    assert _service_area_km(150) == 150
+    assert _service_area_km(0) is None
+    assert _service_area_km(-1) is None
+    assert _service_area_km(None) is None
+

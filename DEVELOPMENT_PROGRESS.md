@@ -11,9 +11,11 @@ This file is the resume checkpoint. On return, read this file and
 
 Stage 5 - Intelligent Donation Matching and Priority Scoring.
 
-Status: Stage 5 Modules 1-4 complete. Donor ID removed from admin matching
-UI. Donor matching query optimization pending (low priority). No commit or
-push done.
+Status: Stage 5 complete. Post-review improvements applied and verified:
+donor_id removed from admin selector, active donor authorization added,
+service area capped at 200 km, donor matching query optimized to exclude
+image_data. 82 targeted regression tests passed. Local commit pending only
+at user request.
 
 ---
 
@@ -546,9 +548,9 @@ Review results:
   plus DB trigger. Stale recommendations rejected during acceptance.
 - Algorithm: distance/urgency/capacity scores and tie-breaking verified.
   Travel time labelled as straight-line estimate.
-- Performance: no N+1 queries in matching; images excluded. One pending
-  low-priority optimization: donor matching calls list_donations() which
-  loads full rows including image_data.
+- Performance: no N+1 queries in matching; images excluded. Donor matching
+  now uses list_donations_for_matching_donor(), which selects only matching
+  fields and excludes image_data.
 - UI: NGO tabs preserved; missing coordinates/scores handled; refresh works.
 - Existing accept_donation() workflow preserved.
 

@@ -116,7 +116,6 @@ class MatchableDonationOption:
     """Lightweight open donation row for the admin matching selector."""
 
     donation_id: int
-    donor_id: int
     food_name: str
     category: str
     food_type: str
@@ -172,6 +171,14 @@ def _positive_float(value) -> float | None:
     return number
 
 
+def _service_area_km(value) -> float | None:
+    """Return a positive service area capped at MAX_SERVICE_AREA_KM."""
+    area = _positive_float(value)
+    if area is None:
+        return None
+    return min(area, MAX_SERVICE_AREA_KM)
+
+
 # ---------------------------------------------------------------------------
 # NGO -> donations
 # ---------------------------------------------------------------------------
@@ -209,6 +216,7 @@ def find_matching_donations(
             raise MatchingValidationError(
                 "Maximum distance must be a number greater than zero."
             )
+        max_distance_clean = min(max_distance_clean, MAX_SERVICE_AREA_KM)
     else:
         max_distance_clean = None
     if (
@@ -232,7 +240,7 @@ def find_matching_donations(
             validate_coordinates(profile.latitude, profile.longitude)
         except DistanceValidationError:
             return []
-        service_area = _positive_float(profile.service_area_km)
+        service_area = _service_area_km(profile.service_area_km)
         if service_area is None:
             return []
         radius = service_area
@@ -484,7 +492,7 @@ def find_matching_ngos_for_donation(donation_id, user_id):
 
         matches: list[NgoMatch] = []
         for row in rows:
-            service_area = _positive_float(row.service_area_km)
+            service_area = _service_area_km(row.service_area_km)
             if service_area is None:
                 continue
             daily_capacity = _decimal_prefix(row.daily_capacity_portions)
@@ -556,7 +564,6 @@ def list_donations_for_matching_admin(admin_id, *, limit=DONATION_CANDIDATE_LIMI
         rows = session.execute(
             select(
                 Donation.id,
-                Donation.donor_id,
                 Donation.food_name,
                 Donation.category,
                 Donation.food_type,
@@ -579,7 +586,6 @@ def list_donations_for_matching_admin(admin_id, *, limit=DONATION_CANDIDATE_LIMI
         return [
             MatchableDonationOption(
                 donation_id=row.id,
-                donor_id=row.donor_id,
                 food_name=row.food_name,
                 category=row.category,
                 food_type=row.food_type,
@@ -600,9 +606,20 @@ def list_donations_for_matching_donor(donor_id):
 
     Selects only the fields used by the donor matching UI. Image data is
     never loaded. Closed, cancelled, expired or otherwise ineligible
-    donations are excluded. Authorization is by donor_id only; the caller
-    must be the authenticated donor.
+    donations are excluded. The caller must be an active donor account.
     """
+    with get_session() as session:
+        caller = session.execute(
+            select(User.id, User.role, User.is_active).where(User.id == donor_id)
+        ).first()
+        if (
+            caller is None
+            or not caller.is_active
+            or caller.role != "donor"
+        ):
+            raise MatchingPermissionError(
+                "Only an active donor account can view matching donations."
+            )
     expire_overdue_donations(donor_id)
     now = _now()
     with get_session() as session:

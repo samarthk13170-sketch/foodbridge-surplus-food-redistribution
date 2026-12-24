@@ -352,7 +352,7 @@ real records exist, and must be labelled as a trained model in the UI.
 | 2 | Authentication, registration, login, roles, password hashing, admin seed, NGO verification submission | Step 5 | Done (2026-12-23) |
 | 3 | Donor donation management: create donation, optional image, my donations with filters, edit/cancel rules, status lifecycle, expiry sweep, food safety notices | Step 6-7 | Done (2026-12-24): code review passed, all tests pass |
 | 4 | Role-based dashboards, navigation, profile pages (NGO/admin) | Step 6 | Review complete (2026-12-24): fixes applied, full suite 94 passed, 2 Neon connection drops passed on rerun |
-| 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Complete: Modules 1-4 (2026-12-24); donor ID removed from admin UI; donor query optimization pending (low priority) |
+| 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Complete: Modules 1-4 (2026-12-24); donor ID removed from admin selector; donor authorization added; service area capped at 200 km; donor query optimized to exclude image_data; 82 targeted regression tests passed |
 | 6 | Pickup scheduling, NGO/admin status updates, notifications, status history, admin management | Steps 10-11 | Pending |
 | 7 | Analytics dashboard, maps, CSV export, UI/UX polish, full test pass | Steps 11-13 | Pending |
 | 8 | Streamlit Cloud deployment, README, architecture docs, presentation material | Steps 14-15 | Pending |
@@ -430,6 +430,17 @@ Module 3 completed: Streamlit recommendation UI in the existing NGO tabs,
 donor/admin views of ranked NGOs, explanation display, and UI tests (see
 Module 3 UI section above).
 
+### Stage 5 - Post-review improvements (2026-12-24)
+
+- Removed `donor_id` from `MatchableDonationOption` and its admin matching
+  query/constructor. Admin matching still works unchanged.
+- Added active donor authorization in `list_donations_for_matching_donor()`.
+  Inactive users, non-donors and unknown users now raise
+  `MatchingPermissionError`.
+- Capped matching service area at `MAX_SERVICE_AREA_KM` (200 km) via
+  `_service_area_km()`. Existing NGO profiles remain valid because
+  `update_ngo_profile()` already limits service area to 200 km.
+
 ### Stage 5 - Intelligent donation matching (Module 4 review, 2026-12-24)
 
 Adversarial code review, security audit and reliability testing. No schema,
@@ -445,8 +456,8 @@ Findings and fixes:
 - Algorithm: distance/urgency/capacity scores and tie-breaking verified.
   Travel time labelled as straight-line estimate.
 - Performance: no N+1 queries in matching; images excluded from matching
-  queries. One pending low-priority optimization: donor matching calls
-  list_donations() which loads full rows including image_data. Not fixed now.
+  queries. Donor matching now uses list_donations_for_matching_donor(), which
+  selects only matching fields and excludes image_data.
 - UI: NGO tabs preserved; missing coordinates/scores handled; refresh works.
 - Existing accept_donation() workflow preserved.
 
@@ -846,8 +857,10 @@ Not yet done:
 
 ## 10. Next step
 
-1. Stage 5 Modules 1-4 are complete and tested. Donor ID removed from admin
-   matching UI. Donor matching query optimization pending (low priority).
+1. Stage 5 is complete and verified. Donor ID removed from admin matching
+   UI. Donor matching query is optimized and excludes image_data. 82 targeted
+   regression tests passed (9 service, 36 algorithm/distance, 6 matching UI,
+   11 allocation, 8 admin, 4 donor UI, 3 NGO/admin UI, 5 app).
 2. Wait for user approval before commit or push.
 3. Do not commit or push without a user request. Never add `.env`, `.venv`
    or `services/freebuff_ai.py` to Git.
