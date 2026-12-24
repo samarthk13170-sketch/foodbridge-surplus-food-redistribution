@@ -1,16 +1,16 @@
-"""FoodBridge Streamlit app: welcome page with login and registration.
+"""FoodBridge Streamlit app: authentication and donor donation management.
 
-Stage 2 covers:
-- Login with email and password (bcrypt check).
-- Donor registration with profile details.
-- NGO registration with verification details (status starts as `pending`).
-- Basic role-aware landing screen. Role dashboards come in Stage 3.
+Stage 2: login, donor and NGO registration, role-aware landing.
+Stage 3: donor donation management (create, list with filters, edit, cancel,
+status lifecycle and food safety notices).
 """
 
 from __future__ import annotations
 
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
+
+from datetime import datetime, timedelta
 
 from services.auth_service import (
     DONOR_TYPES,
@@ -20,6 +20,25 @@ from services.auth_service import (
     register_donor,
     register_ngo,
 )
+from services.donation_service import (
+    CATEGORIES,
+    CATEGORY_LABELS,
+    DONATION_STATUSES,
+    FOOD_TYPES,
+    FOOD_TYPE_LABELS,
+    STATUS_LABELS,
+    UNITS,
+    UNIT_LABELS,
+    DonationError,
+    can_cancel_donation,
+    can_edit_donation,
+    cancel_donation,
+    create_donation,
+    get_status_history,
+    list_donations,
+    update_donation,
+)
+from database.models import Donation
 from utils.session import (
     get_signed_in_user,
     has_role,
@@ -320,6 +339,551 @@ def _render_auth_page() -> None:
         _render_ngo_registration()
 
 
+def _render_donor_dashboard(user) -> None:
+    profile = user.donor_profile
+    st.subheader(profile.organization_name)
+    st.success("Your donor account is active.")
+
+    create_tab, list_tab = st.tabs(["Create donation", "My donations"])
+    with create_tab:
+        _render_create_donation(user)
+    with list_tab:
+        _render_my_donations(user)
+
+
+FOOD_SAFETY_NOTICE = (
+    "FoodBridge helps coordinate food donations. FoodBridge does not certify "
+    "food safety. The donor is responsible for safe storage and handling of "
+    "the food. NGOs should check the food before distribution."
+)
+
+
+def _local_naive(value: datetime | None) -> datetime | None:
+    """Convert a stored UTC datetime to local time for form inputs."""
+    if value is None:
+        return None
+    return value.astimezone().replace(tzinfo=None)
+
+
+def _format_time(value: datetime | None) -> str:
+    if value is None:
+        return "-"
+    return value.astimezone().strftime("%d %b %Y, %I:%M %p")
+
+
+def _render_create_donation(user) -> None:
+    profile = user.donor_profile
+    st.markdown("**New donation**")
+    st.info(FOOD_SAFETY_NOTICE)
+    st.caption(
+        "Food handling and storage: keep hot food hot and cold food cold. "
+        "Store food in clean, covered containers. Refrigerate leftovers quickly. "
+        "Enter the real preparation time and a safe last consumption time."
+    )
+
+    now_local = datetime.now().replace(microsecond=0)
+    with st.form("create_donation_form"):
+        col1, col2 = st.columns(2)
+        with col1:
+            food_name = st.text_input("Food name", key="don_food_name")
+            category = st.selectbox(
+                "Food category",
+                options=list(CATEGORIES),
+                format_func=lambda value: CATEGORY_LABELS.get(value, value),
+                key="don_category",
+            )
+            food_type = st.radio(
+                "Food type",
+                options=list(FOOD_TYPES),
+                format_func=lambda value: FOOD_TYPE_LABELS.get(value, value),
+                horizontal=True,
+                key="don_food_type",
+            )
+            quantity = st.number_input(
+                "Quantity",
+                min_value=0.01,
+                max_value=9999999.99,
+                value=1.0,
+                step=0.5,
+                format="%.2f",
+                key="don_quantity",
+            )
+            unit = st.selectbox(
+                "Unit",
+                options=list(UNITS),
+                format_func=lambda value: UNIT_LABELS.get(value, value),
+                key="don_unit",
+            )
+            estimated_portions = st.number_input(
+                "Estimated meal portions (optional)",
+                min_value=0.01,
+                max_value=9999999.99,
+                value=None,
+                step=1.0,
+                format="%.2f",
+                key="don_portions",
+                help=(
+                    "Used later to match NGO daily capacity. If empty, the "
+                    "quantity value is used."
+                ),
+            )
+        with col2:
+            preparation_time = st.datetime_input(
+                "Preparation date and time",
+                value=now_local - timedelta(minutes=30),
+                key="don_prep_time",
+            )
+            last_consumption_time = st.datetime_input(
+                "Last consumption date and time",
+                value=now_local + timedelta(hours=6),
+                key="don_last_time",
+            )
+            image_file = st.file_uploader(
+                "Food image (optional)",
+                type=["jpg", "jpeg", "png", "webp"],
+                key="don_image",
+                help="The image is resized and compressed before it is saved.",
+            )
+            description = st.text_area(
+                "Description (optional)", key="don_description", height=80
+            )
+
+        st.markdown("**Pickup details**")
+        col1, col2 = st.columns(2)
+        with col1:
+            pickup_address = st.text_area(
+                "Pickup address", value=profile.address, key="don_pickup_address", height=80
+            )
+            contact_name = st.text_input(
+                "Contact name", value=user.full_name, key="don_contact_name"
+            )
+        with col2:
+            pickup_latitude = st.number_input(
+                "Pickup latitude",
+                min_value=-90.0,
+                max_value=90.0,
+                value=float(profile.latitude),
+                step=0.0001,
+                format="%.6f",
+                key="don_pickup_latitude",
+            )
+            pickup_longitude = st.number_input(
+                "Pickup longitude",
+                min_value=-180.0,
+                max_value=180.0,
+                value=float(profile.longitude),
+                step=0.0001,
+                format="%.6f",
+                key="don_pickup_longitude",
+            )
+            contact_phone = st.text_input(
+                "Contact phone (optional)",
+                value=user.phone or "",
+                key="don_contact_phone",
+            )
+
+        st.markdown("**Storage and handling**")
+        storage_instructions = st.text_area(
+            "Storage instructions",
+            key="don_storage_instructions",
+            height=80,
+            placeholder="Example: Keep refrigerated below 5 C in a covered container.",
+        )
+        handling_instructions = st.text_area(
+            "Handling instructions (optional)",
+            key="don_handling_instructions",
+            height=80,
+            placeholder="Example: Reheat before serving. Contains nuts.",
+        )
+
+        submitted = st.form_submit_button(
+            "Post donation", type="primary", use_container_width=True
+        )
+
+    if not submitted:
+        return
+
+    image_bytes = None
+    image_mime_type = None
+    image_original_name = None
+    if image_file is not None:
+        image_bytes = image_file.getvalue()
+        image_mime_type = getattr(image_file, "type", None)
+        image_original_name = getattr(image_file, "name", None)
+
+    try:
+        donation = create_donation(
+            donor_id=user.id,
+            food_name=food_name,
+            category=category,
+            food_type=food_type,
+            quantity=quantity,
+            unit=unit,
+            preparation_time=preparation_time,
+            last_consumption_time=last_consumption_time,
+            pickup_address=pickup_address,
+            pickup_latitude=pickup_latitude,
+            pickup_longitude=pickup_longitude,
+            storage_instructions=storage_instructions,
+            description=description,
+            estimated_portions=estimated_portions,
+            contact_name=contact_name,
+            contact_phone=contact_phone,
+            handling_instructions=handling_instructions,
+            image_bytes=image_bytes,
+            image_mime_type=image_mime_type,
+            image_original_name=image_original_name,
+        )
+    except DonationError as exc:
+        st.error(str(exc))
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+    except Exception:
+        st.error("The donation could not be saved. Please try again.")
+    else:
+        st.success(
+            f"Donation #{donation.id} ({donation.food_name}) posted with status "
+            f"'{STATUS_LABELS.get(donation.status, donation.status)}'. "
+            "Open the 'My donations' tab to see it."
+        )
+
+
+def _render_donation_details(donation: Donation) -> None:
+    st.write(
+        f"**Status:** {STATUS_LABELS.get(donation.status, donation.status)}"
+    )
+    st.write(
+        f"**Quantity:** {donation.quantity_remaining} remaining of "
+        f"{donation.quantity_total} {UNIT_LABELS.get(donation.unit, donation.unit)}"
+    )
+    st.write(
+        f"**Category:** {CATEGORY_LABELS.get(donation.category, donation.category)} | "
+        f"**Food type:** {FOOD_TYPE_LABELS.get(donation.food_type, donation.food_type)}"
+    )
+    if donation.description:
+        st.write(f"**Description:** {donation.description}")
+    st.write(f"**Prepared:** {_format_time(donation.preparation_time)}")
+    st.write(
+        f"**Last consumption:** {_format_time(donation.last_consumption_time)}"
+    )
+    st.write(
+        f"**Pickup address:** {donation.pickup_address} "
+        f"(coordinates: {donation.pickup_latitude:.4f}, {donation.pickup_longitude:.4f})"
+    )
+    contact = donation.contact_name or "-"
+    if donation.contact_phone:
+        contact = f"{contact}, {donation.contact_phone}"
+    st.write(f"**Contact:** {contact}")
+    st.write(f"**Storage instructions:** {donation.storage_instructions}")
+    st.write(f"**Handling instructions:** {donation.handling_instructions}")
+    if donation.status == "cancelled" and donation.cancellation_reason:
+        st.write(f"**Cancellation reason:** {donation.cancellation_reason}")
+    if donation.image_data:
+        st.image(donation.image_data, caption="Donation image", width=320)
+
+
+def _render_edit_donation_form(donation: Donation, donor_id: int) -> None:
+    key = donation.id
+    has_image = donation.image_data is not None
+    with st.form(f"edit_donation_form_{key}"):
+        st.markdown("**Edit donation**")
+        col1, col2 = st.columns(2)
+        with col1:
+            food_name = st.text_input(
+                "Food name", value=donation.food_name, key=f"edit_{key}_food_name"
+            )
+            category = st.selectbox(
+                "Food category",
+                options=list(CATEGORIES),
+                index=list(CATEGORIES).index(donation.category),
+                format_func=lambda value: CATEGORY_LABELS.get(value, value),
+                key=f"edit_{key}_category",
+            )
+            food_type = st.radio(
+                "Food type",
+                options=list(FOOD_TYPES),
+                index=list(FOOD_TYPES).index(donation.food_type),
+                format_func=lambda value: FOOD_TYPE_LABELS.get(value, value),
+                horizontal=True,
+                key=f"edit_{key}_food_type",
+            )
+            quantity = st.number_input(
+                "Quantity",
+                min_value=0.01,
+                max_value=9999999.99,
+                value=float(donation.quantity_total),
+                step=0.5,
+                format="%.2f",
+                key=f"edit_{key}_quantity",
+            )
+            unit = st.selectbox(
+                "Unit",
+                options=list(UNITS),
+                index=list(UNITS).index(donation.unit),
+                format_func=lambda value: UNIT_LABELS.get(value, value),
+                key=f"edit_{key}_unit",
+            )
+            estimated_portions = st.number_input(
+                "Estimated meal portions (optional)",
+                min_value=0.01,
+                max_value=9999999.99,
+                value=None
+                if donation.unit == "portions"
+                else float(donation.portions_total),
+                step=1.0,
+                format="%.2f",
+                key=f"edit_{key}_portions",
+                help=("Ignored when the unit is portions. Empty means use the quantity."),
+            )
+        with col2:
+            preparation_time = st.datetime_input(
+                "Preparation date and time",
+                value=_local_naive(donation.preparation_time),
+                key=f"edit_{key}_prep_time",
+            )
+            last_consumption_time = st.datetime_input(
+                "Last consumption date and time",
+                value=_local_naive(donation.last_consumption_time),
+                key=f"edit_{key}_last_time",
+            )
+            new_image = st.file_uploader(
+                "Replace image (optional)",
+                type=["jpg", "jpeg", "png", "webp"],
+                key=f"edit_{key}_image",
+            )
+            remove_image = False
+            if has_image:
+                remove_image = st.checkbox(
+                    "Remove current image", key=f"edit_{key}_remove_image"
+                )
+            description = st.text_area(
+                "Description (optional)",
+                value=donation.description or "",
+                key=f"edit_{key}_description",
+                height=80,
+            )
+
+        col1, col2 = st.columns(2)
+        with col1:
+            pickup_address = st.text_area(
+                "Pickup address",
+                value=donation.pickup_address,
+                key=f"edit_{key}_pickup_address",
+                height=80,
+            )
+            contact_name = st.text_input(
+                "Contact name",
+                value=donation.contact_name or "",
+                key=f"edit_{key}_contact_name",
+            )
+        with col2:
+            pickup_latitude = st.number_input(
+                "Pickup latitude",
+                min_value=-90.0,
+                max_value=90.0,
+                value=float(donation.pickup_latitude),
+                step=0.0001,
+                format="%.6f",
+                key=f"edit_{key}_pickup_latitude",
+            )
+            pickup_longitude = st.number_input(
+                "Pickup longitude",
+                min_value=-180.0,
+                max_value=180.0,
+                value=float(donation.pickup_longitude),
+                step=0.0001,
+                format="%.6f",
+                key=f"edit_{key}_pickup_longitude",
+            )
+            contact_phone = st.text_input(
+                "Contact phone (optional)",
+                value=donation.contact_phone or "",
+                key=f"edit_{key}_contact_phone",
+            )
+
+        storage_instructions = st.text_area(
+            "Storage instructions",
+            value=donation.storage_instructions,
+            key=f"edit_{key}_storage_instructions",
+            height=80,
+        )
+        handling_value = (
+            "" if donation.handling_instructions == "No special handling instructions provided by the donor." else donation.handling_instructions
+        )
+        handling_instructions = st.text_area(
+            "Handling instructions (optional)",
+            value=handling_value,
+            key=f"edit_{key}_handling_instructions",
+            height=80,
+        )
+
+        saved = st.form_submit_button(
+            "Save changes", type="primary", use_container_width=True
+        )
+
+    if not saved:
+        return
+
+    image_bytes = None
+    image_mime_type = None
+    image_original_name = None
+    if new_image is not None:
+        image_bytes = new_image.getvalue()
+        image_mime_type = getattr(new_image, "type", None)
+        image_original_name = getattr(new_image, "name", None)
+
+    try:
+        update_donation(
+            donation.id,
+            donor_id,
+            food_name=food_name,
+            category=category,
+            food_type=food_type,
+            quantity=quantity,
+            unit=unit,
+            preparation_time=preparation_time,
+            last_consumption_time=last_consumption_time,
+            pickup_address=pickup_address,
+            pickup_latitude=pickup_latitude,
+            pickup_longitude=pickup_longitude,
+            storage_instructions=storage_instructions,
+            description=description,
+            estimated_portions=estimated_portions,
+            contact_name=contact_name,
+            contact_phone=contact_phone,
+            handling_instructions=handling_instructions,
+            image_bytes=image_bytes,
+            image_mime_type=image_mime_type,
+            image_original_name=image_original_name,
+            remove_image=remove_image,
+        )
+    except DonationError as exc:
+        st.error(str(exc))
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+    except Exception:
+        st.error("The changes could not be saved. Please try again.")
+    else:
+        st.success("Donation updated.")
+        st.rerun()
+
+
+def _render_cancel_donation_form(donation: Donation, donor_id: int) -> None:
+    key = donation.id
+    with st.form(f"cancel_donation_form_{key}"):
+        reason = st.text_input(
+            "Cancellation reason",
+            key=f"cancel_{key}_reason",
+            placeholder="Example: Food was kept for another use.",
+        )
+        cancelled = st.form_submit_button("Cancel donation")
+
+    if not cancelled:
+        return
+
+    try:
+        cancel_donation(donation.id, donor_id, reason)
+    except DonationError as exc:
+        st.error(str(exc))
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+    except Exception:
+        st.error("The donation could not be cancelled. Please try again.")
+    else:
+        st.success("Donation cancelled.")
+        st.rerun()
+
+
+def _render_my_donations(user) -> None:
+    st.markdown("**My donations**")
+    st.info(FOOD_SAFETY_NOTICE)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        category_filter = st.selectbox(
+            "Filter by category",
+            options=["All"] + list(CATEGORIES),
+            format_func=lambda value: "All categories"
+            if value == "All"
+            else CATEGORY_LABELS.get(value, value),
+            key="don_filter_category",
+        )
+    with col2:
+        status_filter = st.selectbox(
+            "Filter by status",
+            options=["All"] + list(DONATION_STATUSES),
+            format_func=lambda value: "All statuses"
+            if value == "All"
+            else STATUS_LABELS.get(value, value),
+            key="don_filter_status",
+        )
+
+    try:
+        donations = list_donations(
+            user.id,
+            category=None if category_filter == "All" else category_filter,
+            status=None if status_filter == "All" else status_filter,
+        )
+    except DonationError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+
+    if not donations:
+        st.info("No donations match these filters yet.")
+        return
+
+    st.caption(f"{len(donations)} donation(s) found.")
+    for donation in donations:
+        status_text = STATUS_LABELS.get(donation.status, donation.status)
+        header = f"#{donation.id} - {donation.food_name} - {status_text}"
+        with st.expander(header, expanded=False):
+            _render_donation_details(donation)
+            editable = can_edit_donation(donation)
+            cancellable = can_cancel_donation(donation)
+            if donation.status in ("fully_allocated", "distributed", "expired", "cancelled"):
+                st.info(
+                    f"This donation is {status_text.lower()}. It can no longer be "
+                    "edited or cancelled."
+                )
+            elif editable and not cancellable:
+                st.info(
+                    "Pickup is already scheduled or completed for part of this "
+                    "donation, so it cannot be cancelled."
+                )
+            if editable:
+                _render_edit_donation_form(donation, user.id)
+            if cancellable:
+                _render_cancel_donation_form(donation, user.id)
+
+    st.divider()
+    st.markdown("**Status history**")
+    labels = {
+        donation.id: f"#{donation.id} - {donation.food_name}" for donation in donations
+    }
+    selected_id = st.selectbox(
+        "Select a donation to see its status history",
+        options=list(labels),
+        format_func=lambda value: labels[value],
+        key="don_history_select",
+    )
+    try:
+        history = get_status_history(selected_id, user.id)
+    except DonationError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+    for entry in history:
+        previous = STATUS_LABELS.get(entry.previous_status, entry.previous_status) if entry.previous_status else "New"
+        new = STATUS_LABELS.get(entry.new_status, entry.new_status)
+        note = f" - {entry.note}" if entry.note else ""
+        st.caption(f"{_format_time(entry.created_at)}: {previous} -> {new}{note}")
+
+
 def _render_home(user) -> None:
     header_left, header_right = st.columns([4, 1])
     with header_left:
@@ -353,10 +917,7 @@ def _render_home(user) -> None:
                 st.write(f"Administrator note: {profile.verification_notes}")
         st.info("The NGO dashboard will be added in Stage 3.")
     elif has_role(user, "donor") and user.donor_profile is not None:
-        profile = user.donor_profile
-        st.subheader(profile.organization_name)
-        st.success("Your donor account is active.")
-        st.info("The donor dashboard will be added in Stage 3.")
+        _render_donor_dashboard(user)
     elif has_role(user, "admin"):
         st.success("Administrator account is active.")
         st.info(

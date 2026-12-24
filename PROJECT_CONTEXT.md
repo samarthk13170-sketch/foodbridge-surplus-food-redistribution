@@ -327,8 +327,8 @@ real records exist, and must be labelled as a trained model in the UI.
 | 0 | Inspect repository, choose architecture and database design | Steps 1-2 | Done (2026-12-23) |
 | 1 | Cloud database setup: schema SQL, connection layer, setup script, secrets templates | Steps 3-4 | Done (2026-12-23): Neon project `foodbridge` created, schema applied, all 8 tables verified |
 | 2 | Authentication, registration, login, roles, password hashing, admin seed, NGO verification submission | Step 5 | Done (2026-12-23) |
-| 3 | Role-based dashboards, navigation, profile pages | Step 6 | Pending |
-| 4 | Donation posting, image upload, my donations, donor status tracking, expiry sweep | Step 7 | Pending |
+| 3 | Donor donation management: create donation, optional image, my donations with filters, edit/cancel rules, status lifecycle, expiry sweep, food safety notices | Step 6-7 | Done (2026-12-24): code review passed, all tests pass |
+| 4 | Role-based dashboards, navigation, profile pages (NGO/admin) | Step 6 | Pending |
 | 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Pending |
 | 6 | Pickup scheduling, NGO/admin status updates, notifications, status history, admin management | Steps 10-11 | Pending |
 | 7 | Analytics dashboard, maps, CSV export, UI/UX polish, full test pass | Steps 11-13 | Pending |
@@ -340,6 +340,130 @@ Stage 7 covers auth, donations, matching, allocation and analytics.
 ---
 
 ## 8. Stage log
+
+### Stage 3 - Donor donation management (2026-12-23, reviewed 2026-12-24)
+
+Code review completed on 2026-12-24. Findings:
+- All service functions verified: create, list (with filters), get, edit, cancel,
+  expiry sweep, image processing.
+- Owner-only access verified: every query filters by `donor_id`; another donor's
+  donation returns "not found".
+- Transactions use `SELECT ... FOR UPDATE` on donor and donation rows in
+  edit, cancel and expiry. All queries use SQLAlchemy bound parameters.
+- Time validation: preparation time max 15 minutes in the future; last
+  consumption must be after preparation and still in the future.
+- Status transitions verified: available -> partially_allocated -> fully_allocated
+  -> distributed; available/partially_allocated/fully_allocated -> cancelled;
+  open donations -> expired (lazy sweep).
+- Stage 2 authentication verified: 38 auth tests still pass.
+- No exposed credentials or hardcoded secrets.
+- Image handling: JPEG/PNG/WebP, max 10 MB upload, resized to 1024 px,
+  compressed to JPEG under 512,000 bytes.
+
+Review fixes applied:
+- `services/donation_service.py`: invalid contact phone now raises
+  `DonationValidationError` instead of `auth_service.ValidationError`.
+- `tests/conftest.py`: teardown now deletes test allocations before test
+  donations and users (allocations block deletion with ON DELETE RESTRICT).
+- Purged leftover `fb_test_*` test rows: 9 users, 7 donations, 0 remaining.
+
+Test results after review:
+- Stage 2 auth tests: 38/38 passed.
+- Stage 3 donation service tests: 33/33 passed.
+- Stage 3 donor UI tests: 5/5 passed.
+- Total: 76/76 passed.
+- 7 issues from original test run: 2 failures + 5 teardown errors. All fixed.
+  - Failure 1: code bug (phone validation error type) - fixed.
+  - Failure 2: Neon connection drop during UI form submission - infrastructure.
+  - Errors 1-5: teardown FK violations from allocations - fixed in conftest.
+- 2 transient Neon connection drops during teardown pass on rerun (infrastructure).
+
+Created:
+- `services/donation_service.py` - donor donation service:
+  - `create_donation`, `list_donations` (category/status filters),
+    `get_donation`, `get_status_history`, `update_donation`,
+    `cancel_donation`, `expire_overdue_donations`, `prepare_image`,
+    `can_edit_donation`, `can_cancel_donation`.
+  - Errors: `DonationError`, `DonationValidationError`,
+    `DonationPermissionError`, `DonationStateError`,
+    `DonationNotFoundError`.
+- `tests/test_donation_service.py` - service tests (create, validation,
+  time window, image, ownership, filters, edit, cancel, expiry sweep).
+- `tests/test_donor_ui.py` - headless Streamlit tests for the donor screens.
+- `DEVELOPMENT_PROGRESS.md` - stage checkpoint file.
+
+Modified:
+- `app.py` - donor dashboard now has two tabs:
+  - **Create donation**: food name, category, food type, quantity + unit,
+    optional estimated meal portions, preparation and last consumption date
+    and time, pickup address, latitude/longitude (defaults from donor
+    profile), contact name/phone, description, storage instructions, optional
+    handling instructions, optional image upload. Shows a food safety notice.
+  - **My donations**: filters by category and status, donation details in an
+    expander, inline edit form for eligible donations, cancel form with
+    reason for eligible donations, and a status history view.
+  - Locked donations (fully allocated, distributed, expired, cancelled) hide
+    the edit and cancel forms and show a clear message.
+- `tests/conftest.py` - test cleanup now deletes test donations before test
+  users (donations block user deletion with ON DELETE RESTRICT).
+
+Donation status lifecycle (uses existing schema statuses only):
+- New donation: `available`.
+- `available` -> `partially_allocated` (active allocation exists, remaining > 0).
+- `partially_allocated` -> `fully_allocated` (remaining = 0).
+- `fully_allocated` -> `distributed` (all non-cancelled allocations distributed).
+- `available` / `partially_allocated` / `fully_allocated` -> `cancelled` (donor).
+- `available` / `partially_allocated` / `fully_allocated` -> `expired`
+  (lazy sweep when `last_consumption_time` has passed).
+- Open allocations (`accepted`, `pickup_scheduled`) become `expired` in the
+  sweep and their quantity returns to the donation.
+
+Rules implemented:
+- Only an active user with role `donor` can create donations. Other roles get
+  `DonationPermissionError`.
+- Every read and write query filters on `donor_id`; another donor's donation
+  looks like "not found".
+- Edit allowed only for `available` or `partially_allocated`, before the last
+  consumption time, with no `collected` or `distributed` allocation.
+- Cancel allowed only for `available` or `partially_allocated`, before the
+  last consumption time, with no `pickup_scheduled`, `collected` or
+  `distributed` allocation. A reason is required. Open `accepted` allocations
+  are cancelled with it.
+- Edits cannot lower quantity below the quantity already allocated. Remaining
+  quantity and status are recalculated in the same transaction.
+- Time validation: preparation time not more than 15 minutes in the future;
+  last consumption must be after preparation and still in the future.
+- Food names, categories, food types, units, coordinates, quantity limits and
+  (0, 0) coordinates are validated; handling instructions fall back to a
+  default note if left empty.
+- Images: JPEG, PNG or WebP, up to 10 MB upload; resized to 1024 px and
+  compressed to JPEG under 512,000 bytes with Pillow; stored in
+  `donations.image_data`. Original file name is stored, path parts removed.
+- Status history rows are written for create, edit, cancel and expiry.
+- Transactions use `SELECT ... FOR UPDATE` on the donor and donation rows for
+  edit, cancel and expiry. All queries use SQLAlchemy bound parameters.
+- The UI states clearly that FoodBridge does not certify food safety.
+
+Database changes: none (no schema change; all existing tables and CHECK
+constraints are used).
+
+Tests: 33 service tests + 5 UI tests = 38 Stage 3 tests, all passing.
+Stage 2 auth tests (38) still pass. No regression.
+
+Code review (2026-12-24):
+- All donation service functions reviewed and verified.
+- Owner-only access verified (all queries filter by donor_id).
+- Transactions verified (SELECT FOR UPDATE in edit/cancel/expiry).
+- Time validation verified (preparation max 15 min future, last consumption
+  after preparation and still in future).
+- Status transitions verified (available -> partially_allocated -> fully_allocated
+  -> distributed; cancellation and expiry paths verified).
+- Stage 2 auth still works (38 tests pass).
+- No exposed credentials or hardcoded secrets.
+- Image handling verified (JPEG/PNG/WebP, max 10 MB upload, compressed to JPEG
+  under 512 KB, resized to 1024 px).
+- Review fixes: phone validation error type, conftest teardown order, purged
+  leftover test rows (9 users, 7 donations, 0 remaining).
 
 ### Stage 2 - Authentication, registration and NGO verification submission (2026-12-23)
 

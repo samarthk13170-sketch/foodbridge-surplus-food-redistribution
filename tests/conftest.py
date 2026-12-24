@@ -28,12 +28,35 @@ def test_accounts():
     if not emails:
         return
 
-    from sqlalchemy import delete, func
+    from sqlalchemy import delete, func, or_, select
 
     from database.db import get_session
-    from database.models import User
+    from database.models import Allocation, Donation, User
 
     with get_session() as session:
+        user_ids = list(
+            session.scalars(
+                select(User.id).where(
+                    func.lower(User.email).in_([email.lower() for email in emails])
+                )
+            )
+        )
+        if user_ids:
+            donation_ids = list(
+                session.scalars(
+                    select(Donation.id).where(Donation.donor_id.in_(user_ids))
+                )
+            )
+            # Allocations block donation and user deletion (ON DELETE
+            # RESTRICT). Remove test allocations first. status_history,
+            # notifications and donation_rejections cascade or clear their
+            # references.
+            conditions = [Allocation.ngo_id.in_(user_ids)]
+            if donation_ids:
+                conditions.append(Allocation.donation_id.in_(donation_ids))
+            session.execute(delete(Allocation).where(or_(*conditions)))
+            if donation_ids:
+                session.execute(delete(Donation).where(Donation.id.in_(donation_ids)))
         for email in emails:
             session.execute(
                 delete(User).where(func.lower(User.email) == email.lower())
