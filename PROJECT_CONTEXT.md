@@ -328,7 +328,7 @@ real records exist, and must be labelled as a trained model in the UI.
 | 1 | Cloud database setup: schema SQL, connection layer, setup script, secrets templates | Steps 3-4 | Done (2026-12-23): Neon project `foodbridge` created, schema applied, all 8 tables verified |
 | 2 | Authentication, registration, login, roles, password hashing, admin seed, NGO verification submission | Step 5 | Done (2026-12-23) |
 | 3 | Donor donation management: create donation, optional image, my donations with filters, edit/cancel rules, status lifecycle, expiry sweep, food safety notices | Step 6-7 | Done (2026-12-24): code review passed, all tests pass |
-| 4 | Role-based dashboards, navigation, profile pages (NGO/admin) | Step 6 | Pending |
+| 4 | Role-based dashboards, navigation, profile pages (NGO/admin) | Step 6 | Review complete (2026-12-24): fixes applied, full suite 94 passed, 2 Neon connection drops passed on rerun |
 | 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Pending |
 | 6 | Pickup scheduling, NGO/admin status updates, notifications, status history, admin management | Steps 10-11 | Pending |
 | 7 | Analytics dashboard, maps, CSV export, UI/UX polish, full test pass | Steps 11-13 | Pending |
@@ -340,6 +340,78 @@ Stage 7 covers auth, donations, matching, allocation and analytics.
 ---
 
 ## 8. Stage log
+
+### Stage 4 - NGO and admin dashboards (2026-12-24, review complete)
+
+Code review (2026-12-24):
+- Reviewed `services/allocation_service.py`, `services/admin_service.py`,
+  `app.py`, schema, models, tests and docs.
+- Bugs fixed:
+  1. `admin_service.py`: missing `StatusHistory` import (NameError in
+     approve/reject/toggle).
+  2. `allocation_service.py`: `.in_()` called with several positional
+     arguments (TypeError) in discovery and duplicate-claim check.
+  3. `allocation_service.py`: `_lock_ngo` blocked all NGO actions when
+     `is_accepting` was false; check moved to `accept_donation` only.
+  4. `allocation_service.py`: `mark_collected` allowed collecting directly
+     from `accepted`; restricted to `pickup_scheduled`.
+  5. `allocation_service.py`: partial collection did not return the
+     uncollected difference to the donation. Fixed.
+  6. `allocation_service.py`: `mark_distributed` could mark a donation
+     `distributed` with remaining quantity. Fixed to recompute status.
+  7. `admin_service.py` + `app.py`: added service-level admin checks to
+     dashboard stats, NGO lists, users, donations and allocations.
+  8. `admin_service.py`: combined ~27 scalar dashboard queries into 4
+     grouped queries for responsiveness on Neon.
+  9. Removed unused imports in `update_ngo_profile`.
+- Security checks passed: verified-only NGO acceptance, NGO ownership of
+  allocations, admin-only verification/read functions, no self-approval, no
+  self-deactivation, role routing, no password hash in UI output, bound
+  SQLAlchemy parameters.
+- Concurrency: `SELECT ... FOR UPDATE` on NGO and donation rows plus DB trigger
+  `check_allocation_within_donation`. Two-thread test for 60 of 100 quantity:
+  one success, one rejection, 60 reserved, no over-allocation.
+- Tests added: `tests/test_allocation_service.py` (11),
+  `tests/test_admin_service.py` (8), `tests/test_ngo_admin_ui.py` (3).
+- Targeted runs after fixes: allocation 10/11 (one wrong test expectation
+  corrected), admin + UI re-checks pass.
+- Full suite (`.venv/Scripts/python.exe -m pytest tests -q`): 94 passed,
+  2 failed, 0 errors, 0 skipped in 2761.94s. Both failures were Neon
+  connection drops (`psycopg.OperationalError`): admin dashboard stats test
+  and Stage 3 invalid-input donation test. Both passed on isolated rerun.
+- No open code bugs remain from this review. Stage 4 is ready for commit
+  after user approval. Stage 5 needs user confirmation.
+
+Implemented:
+- `services/allocation_service.py` - NGO donation discovery, acceptance with
+  concurrency protection (SELECT ... FOR UPDATE + DB trigger), pickup scheduling,
+  collection marking, distribution marking, allocation cancellation.
+- `services/admin_service.py` - admin dashboard statistics, NGO verification
+  management (approve/reject), user management (activate/deactivate),
+  donation/allocation monitoring, NGO profile editing.
+- `app.py` - NGO dashboard (overview, available donations, allocations, profile),
+  admin dashboard (overview with Plotly charts, NGO verification, users,
+  donations, allocations). Role-based routing updated.
+
+Modules completed:
+- Module A: NGO Dashboard (metrics, activity summary, capacity).
+- Module B: Donation Discovery (browse, filter by category/food type/quantity/distance).
+- Module C: Donation Acceptance (full/partial, over-allocation prevention via
+  row locking + DB trigger).
+- Module D: Pickup Management (schedule, collect with actual quantity, distribute).
+- Module E: NGO Profile (view and edit where permitted).
+- Module F: Admin Dashboard (real DB stats, Plotly charts).
+- Module G: NGO Verification Management (approve/reject with reason and timestamp).
+- Module H: User and Donation Management (view users, toggle active, view donations/allocations).
+
+Created:
+- `services/allocation_service.py`
+- `services/admin_service.py`
+
+Modified:
+- `app.py` - added NGO dashboard and admin dashboard, role-based routing.
+
+Database changes: none (uses existing tables and constraints).
 
 ### Stage 3 - Donor donation management (2026-12-23, reviewed 2026-12-24)
 
@@ -587,5 +659,5 @@ Not yet done:
    then `git commit -m "Added authentication, registration and admin seed"`.
 2. Push only when the user asks.
 3. Add `DATABASE_URL` and the `ADMIN_*` keys to Streamlit secrets on deploy.
-4. Start Stage 3 (role dashboards, navigation, profile pages) only after user
-   confirmation.
+4. Stage 4 in progress: NGO and admin dashboards implemented. Continue with
+   testing and verification.

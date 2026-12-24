@@ -38,6 +38,39 @@ from services.donation_service import (
     list_donations,
     update_donation,
 )
+from services.allocation_service import (
+    AllocationError,
+    AllocationNotFoundError,
+    AllocationPermissionError,
+    AllocationStateError,
+    AllocationValidationError,
+    accept_donation,
+    cancel_allocation,
+    get_allocation,
+    get_donation_for_ngo,
+    get_ngo_open_capacity,
+    list_available_donations,
+    list_ngo_allocations,
+    mark_collected,
+    mark_distributed,
+    schedule_pickup,
+)
+from services.admin_service import (
+    AdminError,
+    AdminPermissionError,
+    AdminValidationError,
+    approve_ngo,
+    get_admin_dashboard_stats,
+    get_ngo_dashboard_stats,
+    list_all_allocations,
+    list_all_donations,
+    list_all_users,
+    list_ngos_by_status,
+    list_pending_ngos,
+    reject_ngo,
+    toggle_user_active,
+    update_ngo_profile,
+)
 from database.models import Donation
 from utils.session import (
     get_signed_in_user,
@@ -884,6 +917,719 @@ def _render_my_donations(user) -> None:
         st.caption(f"{_format_time(entry.created_at)}: {previous} -> {new}{note}")
 
 
+def _render_ngo_dashboard(user) -> None:
+    profile = user.ngo_profile
+    st.subheader(profile.organization_name)
+    st.caption(f"Registration number: {profile.registration_number}")
+
+    status = profile.verification_status
+    if status == "pending":
+        st.warning(
+            "Your NGO verification is pending. An administrator will review "
+            "the details you submitted. You cannot accept donations until verified."
+        )
+    elif status == "verified":
+        st.success("Your NGO is verified.")
+    else:
+        st.error("Your NGO verification was rejected.")
+        if profile.verification_notes:
+            st.write(f"Administrator note: {profile.verification_notes}")
+
+    if status != "verified":
+        st.info("Only verified NGOs can browse and accept donations.")
+        _render_ngo_profile(user)
+        return
+
+    tabs = st.tabs([
+        "Dashboard", "Available donations", "My allocations", "Profile"
+    ])
+    with tabs[0]:
+        _render_ngo_dashboard_overview(user)
+    with tabs[1]:
+        _render_ngo_available_donations(user)
+    with tabs[2]:
+        _render_ngo_allocations(user)
+    with tabs[3]:
+        _render_ngo_profile(user)
+
+
+def _render_ngo_dashboard_overview(user) -> None:
+    try:
+        stats = get_ngo_dashboard_stats(user.id)
+    except (AdminError, AllocationError) as exc:
+        st.error(str(exc))
+        return
+    except Exception:
+        st.error("Could not load dashboard statistics.")
+        return
+
+    st.markdown("**NGO activity summary**")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Accepted donations", stats["total_accepted"])
+    with col2:
+        st.metric("Scheduled pickups", stats["scheduled_pickups"])
+    with col3:
+        st.metric("Completed collections", stats["completed_collections"])
+    with col4:
+        st.metric("Distributed", stats["distributed"])
+
+    st.divider()
+    col1, col2 = st.columns(2)
+    with col1:
+        st.metric("Collected quantity", f"{stats['total_collected_quantity']:.2f}")
+    with col2:
+        st.metric("Distributed quantity", f"{stats['total_distributed_quantity']:.2f}")
+
+    st.divider()
+    st.markdown("**Capacity**")
+    st.write(f"Daily capacity: {stats['daily_capacity']:.0f} portions")
+    st.write(f"Open capacity: {stats['open_capacity']:.0f} portions")
+    st.write(f"Accepting donations: {'Yes' if stats['is_accepting'] else 'No'}")
+
+
+def _render_ngo_available_donations(user) -> None:
+    st.markdown("**Available donations**")
+    st.info(FOOD_SAFETY_NOTICE)
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        category_filter = st.selectbox(
+            "Filter by category",
+            options=["All"] + list(CATEGORIES),
+            format_func=lambda v: "All categories" if v == "All" else CATEGORY_LABELS.get(v, v),
+            key="ngo_filter_category",
+        )
+    with col2:
+        food_type_filter = st.selectbox(
+            "Filter by food type",
+            options=["All", "vegetarian", "non_vegetarian"],
+            format_func=lambda v: "All types" if v == "All" else FOOD_TYPE_LABELS.get(v, v),
+            key="ngo_filter_food_type",
+        )
+    with col3:
+        min_qty = st.number_input(
+            "Minimum quantity",
+            min_value=0.0,
+            value=0.0,
+            step=1.0,
+            key="ngo_filter_min_qty",
+        )
+
+    max_distance = st.slider(
+        "Maximum distance (km)", min_value=5, max_value=100, value=50, key="ngo_max_distance"
+    )
+
+    try:
+        donations = list_available_donations(
+            user.id,
+            category=None if category_filter == "All" else category_filter,
+            food_type=None if food_type_filter == "All" else food_type_filter,
+            min_quantity=min_qty if min_qty > 0 else None,
+            max_distance_km=max_distance,
+        )
+    except (AllocationError, AllocationPermissionError) as exc:
+        st.error(str(exc))
+        return
+    except Exception:
+        st.error("Could not load donations.")
+        return
+
+    if not donations:
+        st.info("No available donations match your filters.")
+        return
+
+    st.caption(f"{len(donations)} donation(s) found.")
+    for donation in donations:
+        header = f"#{donation.id} - {donation.food_name} - {donation.quantity_remaining} {donation.unit} remaining"
+        with st.expander(header, expanded=False):
+            st.write(f"**Category:** {CATEGORY_LABELS.get(donation.category, donation.category)}")
+            st.write(f"**Food type:** {FOOD_TYPE_LABELS.get(donation.food_type, donation.food_type)}")
+            st.write(f"**Quantity remaining:** {donation.quantity_remaining} of {donation.quantity_total} {donation.unit}")
+            st.write(f"**Prepared:** {_format_time(donation.preparation_time)}")
+            st.write(f"**Last consumption:** {_format_time(donation.last_consumption_time)}")
+            st.write(f"**Pickup address:** {donation.pickup_address}")
+            st.write(f"**Coordinates:** {donation.pickup_latitude:.4f}, {donation.pickup_longitude:.4f}")
+            st.write(f"**Storage instructions:** {donation.storage_instructions}")
+            if donation.handling_instructions and donation.handling_instructions != "No special handling instructions provided by the donor.":
+                st.write(f"**Handling instructions:** {donation.handling_instructions}")
+            if donation.image_data:
+                st.image(donation.image_data, caption="Donation image", width=240)
+
+            # Accept form
+            with st.form(f"accept_form_{donation.id}"):
+                qty = st.number_input(
+                    "Quantity to accept",
+                    min_value=0.01,
+                    max_value=float(donation.quantity_remaining),
+                    value=float(donation.quantity_remaining),
+                    step=0.5,
+                    format="%.2f",
+                    key=f"accept_qty_{donation.id}",
+                )
+                portions = st.number_input(
+                    "Estimated portions (optional)",
+                    min_value=0.01,
+                    max_value=9999999.99,
+                    value=None,
+                    step=1.0,
+                    format="%.2f",
+                    key=f"accept_portions_{donation.id}",
+                )
+                submitted = st.form_submit_button("Accept donation", type="primary")
+
+            if submitted:
+                try:
+                    allocation = accept_donation(
+                        ngo_id=user.id,
+                        donation_id=donation.id,
+                        quantity=qty,
+                        portions=portions if portions else None,
+                    )
+                except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("The donation could not be accepted. Please try again.")
+                else:
+                    st.success(f"Donation accepted (allocation #{allocation.id}).")
+                    st.rerun()
+
+
+def _render_ngo_allocations(user) -> None:
+    st.markdown("**My allocations**")
+
+    status_filter = st.selectbox(
+        "Filter by status",
+        options=["All", "accepted", "pickup_scheduled", "collected", "distributed", "cancelled", "expired"],
+        format_func=lambda v: "All statuses" if v == "All" else v.replace("_", " ").title(),
+        key="ngo_alloc_status_filter",
+    )
+
+    try:
+        allocations = list_ngo_allocations(
+            user.id,
+            status=None if status_filter == "All" else status_filter,
+        )
+    except (AllocationError, AllocationPermissionError) as exc:
+        st.error(str(exc))
+        return
+    except Exception:
+        st.error("Could not load allocations.")
+        return
+
+    if not allocations:
+        st.info("No allocations found.")
+        return
+
+    for alloc in allocations:
+        status_text = alloc.status.replace("_", " ").title()
+        header = f"Allocation #{alloc.id} - Donation #{alloc.donation_id} - {status_text}"
+        with st.expander(header, expanded=False):
+            st.write(f"**Quantity:** {alloc.quantity}")
+            st.write(f"**Portions:** {alloc.portions}")
+            st.write(f"**Status:** {status_text}")
+            st.write(f"**Accepted at:** {_format_time(alloc.accepted_at)}")
+            if alloc.pickup_scheduled_at:
+                st.write(f"**Pickup scheduled:** {_format_time(alloc.pickup_scheduled_at)}")
+            if alloc.pickup_completed_at:
+                st.write(f"**Collected at:** {_format_time(alloc.pickup_completed_at)}")
+            if alloc.distributed_at:
+                st.write(f"**Distributed at:** {_format_time(alloc.distributed_at)}")
+            if alloc.cancellation_reason:
+                st.write(f"**Cancellation reason:** {alloc.cancellation_reason}")
+
+            # Actions based on status
+            if alloc.status == "accepted":
+                with st.form(f"schedule_form_{alloc.id}"):
+                    scheduled = st.datetime_input(
+                        "Pickup date and time",
+                        value=datetime.now().replace(microsecond=0) + timedelta(hours=2),
+                        key=f"schedule_time_{alloc.id}",
+                    )
+                    submit = st.form_submit_button("Schedule pickup")
+                if submit:
+                    try:
+                        schedule_pickup(alloc.id, user.id, scheduled)
+                    except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not schedule pickup.")
+                    else:
+                        st.success("Pickup scheduled.")
+                        st.rerun()
+
+                with st.form(f"cancel_alloc_form_{alloc.id}"):
+                    reason = st.text_input("Cancellation reason", key=f"cancel_alloc_reason_{alloc.id}")
+                    cancel = st.form_submit_button("Cancel allocation")
+                if cancel:
+                    try:
+                        cancel_allocation(alloc.id, user.id, reason)
+                    except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not cancel allocation.")
+                    else:
+                        st.success("Allocation cancelled.")
+                        st.rerun()
+
+            elif alloc.status == "pickup_scheduled":
+                with st.form(f"collect_form_{alloc.id}"):
+                    collected_qty = st.number_input(
+                        "Actual collected quantity (optional)",
+                        min_value=0.01,
+                        max_value=float(alloc.quantity),
+                        value=float(alloc.quantity),
+                        step=0.5,
+                        format="%.2f",
+                        key=f"collected_qty_{alloc.id}",
+                    )
+                    collect = st.form_submit_button("Mark as collected")
+                if collect:
+                    try:
+                        mark_collected(alloc.id, user.id, collected_qty)
+                    except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not mark as collected.")
+                    else:
+                        st.success("Marked as collected.")
+                        st.rerun()
+
+                with st.form(f"cancel_alloc_form2_{alloc.id}"):
+                    reason = st.text_input("Cancellation reason", key=f"cancel_alloc_reason2_{alloc.id}")
+                    cancel = st.form_submit_button("Cancel allocation")
+                if cancel:
+                    try:
+                        cancel_allocation(alloc.id, user.id, reason)
+                    except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not cancel allocation.")
+                    else:
+                        st.success("Allocation cancelled.")
+                        st.rerun()
+
+            elif alloc.status == "collected":
+                if st.button(f"Mark as distributed", key=f"dist_btn_{alloc.id}"):
+                    try:
+                        mark_distributed(alloc.id, user.id)
+                    except (AllocationError, AllocationPermissionError, AllocationStateError, AllocationValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not mark as distributed.")
+                    else:
+                        st.success("Marked as distributed.")
+                        st.rerun()
+
+
+def _render_ngo_profile(user) -> None:
+    profile = user.ngo_profile
+    st.markdown("**NGO profile**")
+    st.write(f"**Organization name:** {profile.organization_name}")
+    st.write(f"**Registration number:** {profile.registration_number}")
+    st.write(f"**Contact person:** {profile.contact_person or '-'}")
+    st.write(f"**Address:** {profile.address}")
+    st.write(f"**City:** {profile.city}")
+    st.write(f"**State:** {profile.state or '-'}")
+    st.write(f"**Pincode:** {profile.pincode or '-'}")
+    st.write(f"**Latitude:** {profile.latitude}")
+    st.write(f"**Longitude:** {profile.longitude}")
+    st.write(f"**Service area:** {profile.service_area_km} km")
+    st.write(f"**Daily capacity:** {profile.daily_capacity_portions} portions")
+    st.write(f"**Accepting donations:** {'Yes' if profile.is_accepting else 'No'}")
+    st.write(f"**Verification status:** {profile.verification_status}")
+    if profile.verification_notes:
+        st.write(f"**Verification notes:** {profile.verification_notes}")
+
+    if profile.verification_status != "verified":
+        st.info("Profile editing is available after verification.")
+        return
+
+    with st.expander("Edit profile", expanded=False):
+        with st.form("ngo_profile_form"):
+            org_name = st.text_input("Organization name", value=profile.organization_name)
+            contact = st.text_input("Contact person", value=profile.contact_person or "")
+            address = st.text_area("Address", value=profile.address)
+            city = st.text_input("City", value=profile.city)
+            state = st.text_input("State", value=profile.state or "")
+            pincode = st.text_input("Pincode", value=profile.pincode or "")
+            lat = st.number_input("Latitude", value=float(profile.latitude), format="%.6f")
+            lon = st.number_input("Longitude", value=float(profile.longitude), format="%.6f")
+            area = st.number_input("Service area (km)", value=float(profile.service_area_km), min_value=1.0, max_value=200.0)
+            capacity = st.number_input("Daily capacity (portions)", value=float(profile.daily_capacity_portions), min_value=1.0)
+            accepting = st.checkbox("Accepting donations", value=profile.is_accepting)
+            submitted = st.form_submit_button("Save profile", type="primary")
+
+        if submitted:
+            try:
+                update_ngo_profile(
+                    user.id,
+                    organization_name=org_name,
+                    contact_person=contact,
+                    address=address,
+                    city=city,
+                    state=state,
+                    pincode=pincode,
+                    latitude=lat,
+                    longitude=lon,
+                    service_area_km=area,
+                    daily_capacity_portions=capacity,
+                    is_accepting=accepting,
+                )
+            except (AdminError, AdminPermissionError, AdminValidationError) as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Could not update profile.")
+            else:
+                st.success("Profile updated.")
+                st.rerun()
+
+
+def _render_admin_dashboard(user) -> None:
+    st.subheader("Admin dashboard")
+    st.success("Administrator account is active.")
+
+    tabs = st.tabs([
+        "Overview", "NGO verification", "Users", "Donations", "Allocations"
+    ])
+    with tabs[0]:
+        _render_admin_overview(user)
+    with tabs[1]:
+        _render_admin_ngo_verification(user)
+    with tabs[2]:
+        _render_admin_users(user)
+    with tabs[3]:
+        _render_admin_donations(user)
+    with tabs[4]:
+        _render_admin_allocations(user)
+
+
+def _render_admin_overview(user) -> None:
+    try:
+        stats = get_admin_dashboard_stats(user.id)
+    except Exception:
+        st.error("Could not load dashboard statistics.")
+        return
+
+    st.markdown("**User statistics**")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Total users", stats["total_users"])
+    with col2:
+        st.metric("Donors", stats["total_donors"])
+    with col3:
+        st.metric("NGOs", stats["total_ngos"])
+    with col4:
+        st.metric("Admins", stats["total_admins"])
+
+    st.divider()
+    st.markdown("**NGO verification**")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Pending", stats["pending_verifications"])
+    with col2:
+        st.metric("Verified", stats["verified_ngos"])
+    with col3:
+        st.metric("Rejected", stats["rejected_ngos"])
+
+    st.divider()
+    st.markdown("**Donation statistics**")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Total donations", stats["total_donations"])
+    with col2:
+        st.metric("Available", stats["available_donations"])
+    with col3:
+        st.metric("Partially allocated", stats["partially_allocated_donations"])
+    with col4:
+        st.metric("Fully allocated", stats["fully_allocated_donations"])
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Distributed", stats["distributed_donations"])
+    with col2:
+        st.metric("Expired", stats["expired_donations"])
+    with col3:
+        st.metric("Cancelled", stats["cancelled_donations"])
+
+    st.divider()
+    st.markdown("**Allocation statistics**")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Total allocations", stats["total_allocations"])
+    with col2:
+        st.metric("Accepted", stats["accepted_allocations"])
+    with col3:
+        st.metric("Pickup scheduled", stats["pickup_scheduled_allocations"])
+    with col4:
+        st.metric("Collected", stats["collected_allocations"])
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.metric("Distributed allocations", stats["distributed_allocations"])
+    with col2:
+        st.metric("Collected quantity", f"{stats['collected_quantity']:.2f}")
+
+    st.divider()
+    st.markdown("**Charts**")
+    try:
+        import plotly.express as px
+        import pandas as pd
+
+        donation_data = pd.DataFrame({
+            "Status": ["Available", "Partial", "Full", "Distributed", "Expired", "Cancelled"],
+            "Count": [
+                stats["available_donations"],
+                stats["partially_allocated_donations"],
+                stats["fully_allocated_donations"],
+                stats["distributed_donations"],
+                stats["expired_donations"],
+                stats["cancelled_donations"],
+            ],
+        })
+        fig = px.pie(donation_data, values="Count", names="Status", title="Donation Status Distribution")
+        st.plotly_chart(fig, use_container_width=True)
+
+        ngo_data = pd.DataFrame({
+            "Status": ["Pending", "Verified", "Rejected"],
+            "Count": [
+                stats["pending_verifications"],
+                stats["verified_ngos"],
+                stats["rejected_ngos"],
+            ],
+        })
+        fig2 = px.bar(ngo_data, x="Status", y="Count", title="NGO Verification Status")
+        st.plotly_chart(fig2, use_container_width=True)
+    except Exception:
+        st.warning("Charts could not be rendered.")
+
+
+def _render_admin_ngo_verification(user) -> None:
+    st.markdown("**Pending NGO applications**")
+    try:
+        pending = list_pending_ngos(user.id)
+    except Exception:
+        st.error("Could not load pending NGOs.")
+        return
+
+    if not pending:
+        st.info("No pending NGO applications.")
+    else:
+        for u, profile in pending:
+            with st.expander(f"{profile.organization_name} ({u.email})", expanded=False):
+                st.write(f"**Full name:** {u.full_name}")
+                st.write(f"**Email:** {u.email}")
+                st.write(f"**Phone:** {u.phone or '-'}")
+                st.write(f"**Organization:** {profile.organization_name}")
+                st.write(f"**Registration number:** {profile.registration_number}")
+                st.write(f"**Contact person:** {profile.contact_person or '-'}")
+                st.write(f"**Address:** {profile.address}")
+                st.write(f"**City:** {profile.city}")
+                st.write(f"**State:** {profile.state or '-'}")
+                st.write(f"**Pincode:** {profile.pincode or '-'}")
+                st.write(f"**Latitude:** {profile.latitude}")
+                st.write(f"**Longitude:** {profile.longitude}")
+                st.write(f"**Service area:** {profile.service_area_km} km")
+                st.write(f"**Daily capacity:** {profile.daily_capacity_portions} portions")
+                st.write(f"**Verification details:** {profile.verification_details or '-'}")
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    with st.form(f"approve_form_{u.id}"):
+                        approve = st.form_submit_button("Approve", type="primary")
+                    if approve:
+                        try:
+                            approve_ngo(user.id, u.id)
+                        except (AdminError, AdminPermissionError, AdminValidationError) as exc:
+                            st.error(str(exc))
+                        except Exception:
+                            st.error("Could not approve NGO.")
+                        else:
+                            st.success("NGO approved.")
+                            st.rerun()
+                with col2:
+                    with st.form(f"reject_form_{u.id}"):
+                        reason = st.text_input("Rejection reason", key=f"reject_reason_{u.id}")
+                        reject = st.form_submit_button("Reject")
+                    if reject:
+                        try:
+                            reject_ngo(user.id, u.id, reason)
+                        except (AdminError, AdminPermissionError, AdminValidationError) as exc:
+                            st.error(str(exc))
+                        except Exception:
+                            st.error("Could not reject NGO.")
+                        else:
+                            st.success("NGO rejected.")
+                            st.rerun()
+
+    st.divider()
+    st.markdown("**Verified NGOs**")
+    try:
+        verified = list_ngos_by_status(user.id, "verified")
+    except Exception:
+        st.error("Could not load verified NGOs.")
+        return
+    if not verified:
+        st.info("No verified NGOs.")
+    else:
+        for u, profile in verified:
+            st.write(f"- {profile.organization_name} ({u.email})")
+
+    st.divider()
+    st.markdown("**Rejected NGOs**")
+    try:
+        rejected = list_ngos_by_status(user.id, "rejected")
+    except Exception:
+        st.error("Could not load rejected NGOs.")
+        return
+    if not rejected:
+        st.info("No rejected NGOs.")
+    else:
+        for u, profile in rejected:
+            st.write(f"- {profile.organization_name} ({u.email}) - {profile.verification_notes or 'No reason'}")
+
+
+def _render_admin_users(user) -> None:
+    st.markdown("**Registered users**")
+    role_filter = st.selectbox(
+        "Filter by role",
+        options=["All", "donor", "ngo", "admin"],
+        key="admin_user_role_filter",
+    )
+    active_filter = st.selectbox(
+        "Filter by status",
+        options=["All", "Active", "Inactive"],
+        key="admin_user_active_filter",
+    )
+
+    try:
+        users = list_all_users(
+            user.id,
+            role=None if role_filter == "All" else role_filter,
+            is_active=None if active_filter == "All" else (active_filter == "Active"),
+        )
+    except Exception:
+        st.error("Could not load users.")
+        return
+
+    if not users:
+        st.info("No users found.")
+        return
+
+    st.caption(f"{len(users)} user(s) found.")
+    for u in users:
+        status_text = "Active" if u.is_active else "Inactive"
+        header = f"#{u.id} - {u.full_name} ({u.email}) - {u.role} - {status_text}"
+        with st.expander(header, expanded=False):
+            st.write(f"**Role:** {u.role}")
+            st.write(f"**Email:** {u.email}")
+            st.write(f"**Full name:** {u.full_name}")
+            st.write(f"**Phone:** {u.phone or '-'}")
+            st.write(f"**Active:** {u.is_active}")
+            st.write(f"**Created:** {_format_time(u.created_at)}")
+            st.write(f"**Last login:** {_format_time(u.last_login_at)}")
+
+            if u.role != "admin" and u.id != user.id:
+                if st.button(
+                    "Deactivate" if u.is_active else "Activate",
+                    key=f"toggle_user_{u.id}",
+                ):
+                    try:
+                        toggle_user_active(user.id, u.id)
+                    except (AdminError, AdminPermissionError, AdminValidationError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Could not update user status.")
+                    else:
+                        st.success("User status updated.")
+                        st.rerun()
+
+
+def _render_admin_donations(user) -> None:
+    st.markdown("**All donations**")
+    status_filter = st.selectbox(
+        "Filter by status",
+        options=["All"] + list(DONATION_STATUSES),
+        format_func=lambda v: "All statuses" if v == "All" else STATUS_LABELS.get(v, v),
+        key="admin_donation_status_filter",
+    )
+    category_filter = st.selectbox(
+        "Filter by category",
+        options=["All"] + list(CATEGORIES),
+        format_func=lambda v: "All categories" if v == "All" else CATEGORY_LABELS.get(v, v),
+        key="admin_donation_category_filter",
+    )
+
+    try:
+        donations = list_all_donations(
+            user.id,
+            status=None if status_filter == "All" else status_filter,
+            category=None if category_filter == "All" else category_filter,
+        )
+    except Exception:
+        st.error("Could not load donations.")
+        return
+
+    if not donations:
+        st.info("No donations found.")
+        return
+
+    st.caption(f"{len(donations)} donation(s) found.")
+    for d in donations:
+        status_text = STATUS_LABELS.get(d.status, d.status)
+        header = f"#{d.id} - {d.food_name} - {status_text} - Donor #{d.donor_id}"
+        with st.expander(header, expanded=False):
+            st.write(f"**Status:** {status_text}")
+            st.write(f"**Category:** {CATEGORY_LABELS.get(d.category, d.category)}")
+            st.write(f"**Food type:** {FOOD_TYPE_LABELS.get(d.food_type, d.food_type)}")
+            st.write(f"**Quantity:** {d.quantity_remaining} remaining of {d.quantity_total} {d.unit}")
+            st.write(f"**Prepared:** {_format_time(d.preparation_time)}")
+            st.write(f"**Last consumption:** {_format_time(d.last_consumption_time)}")
+            st.write(f"**Pickup address:** {d.pickup_address}")
+            st.write(f"**Created:** {_format_time(d.created_at)}")
+
+
+def _render_admin_allocations(user) -> None:
+    st.markdown("**All allocations**")
+    status_filter = st.selectbox(
+        "Filter by status",
+        options=["All", "accepted", "pickup_scheduled", "collected", "distributed", "cancelled", "expired"],
+        format_func=lambda v: "All statuses" if v == "All" else v.replace("_", " ").title(),
+        key="admin_alloc_status_filter",
+    )
+
+    try:
+        allocations = list_all_allocations(
+            user.id,
+            status=None if status_filter == "All" else status_filter,
+        )
+    except Exception:
+        st.error("Could not load allocations.")
+        return
+
+    if not allocations:
+        st.info("No allocations found.")
+        return
+
+    st.caption(f"{len(allocations)} allocation(s) found.")
+    for a in allocations:
+        status_text = a.status.replace("_", " ").title()
+        header = f"Allocation #{a.id} - Donation #{a.donation_id} - NGO #{a.ngo_id} - {status_text}"
+        with st.expander(header, expanded=False):
+            st.write(f"**Quantity:** {a.quantity}")
+            st.write(f"**Portions:** {a.portions}")
+            st.write(f"**Status:** {status_text}")
+            st.write(f"**Accepted at:** {_format_time(a.accepted_at)}")
+            if a.pickup_scheduled_at:
+                st.write(f"**Pickup scheduled:** {_format_time(a.pickup_scheduled_at)}")
+            if a.pickup_completed_at:
+                st.write(f"**Collected at:** {_format_time(a.pickup_completed_at)}")
+            if a.distributed_at:
+                st.write(f"**Distributed at:** {_format_time(a.distributed_at)}")
+            if a.cancellation_reason:
+                st.write(f"**Cancellation reason:** {a.cancellation_reason}")
+
+
 def _render_home(user) -> None:
     header_left, header_right = st.columns([4, 1])
     with header_left:
@@ -900,30 +1646,11 @@ def _render_home(user) -> None:
     st.divider()
 
     if has_role(user, "ngo") and user.ngo_profile is not None:
-        profile = user.ngo_profile
-        st.subheader(profile.organization_name)
-        st.caption(f"Registration number: {profile.registration_number}")
-        status = profile.verification_status
-        if status == "pending":
-            st.warning(
-                "Your NGO verification is pending. An administrator will review "
-                "the details you submitted."
-            )
-        elif status == "verified":
-            st.success("Your NGO is verified.")
-        else:
-            st.error("Your NGO verification was rejected.")
-            if profile.verification_notes:
-                st.write(f"Administrator note: {profile.verification_notes}")
-        st.info("The NGO dashboard will be added in Stage 3.")
+        _render_ngo_dashboard(user)
     elif has_role(user, "donor") and user.donor_profile is not None:
         _render_donor_dashboard(user)
     elif has_role(user, "admin"):
-        st.success("Administrator account is active.")
-        st.info(
-            "Admin tools for NGO verification review and user management are "
-            "planned for later stages."
-        )
+        _render_admin_dashboard(user)
     else:
         st.info("Your role dashboard will be added in the next stage.")
 
