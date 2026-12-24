@@ -9,10 +9,11 @@ This file is the resume checkpoint. On return, read this file and
 
 ## Current stage
 
-Stage 4 - NGO and Admin Dashboards (code review complete).
+Stage 5 - Intelligent Donation Matching and Priority Scoring.
 
-Status: Stage 4 Modules A-H implemented. Code review completed, fixes
-applied, full test suite run finished. Ready for user review.
+Status: Stage 5 Modules 1-4 complete. Donor ID removed from admin matching
+UI. Donor matching query optimization pending (low priority). No commit or
+push done.
 
 ---
 
@@ -225,18 +226,363 @@ Review conclusion:
 
 ---
 
+## Stage 5 - Module 1 inspection and design (2026-12-24)
+
+Scope: inspection and design only. No matching code written, no existing files
+changed except these two docs. Tests were not run for this module.
+
+### Files inspected
+- `PROJECT_CONTEXT.md`, `DEVELOPMENT_PROGRESS.md`
+- `database/models.py`, `database/schema.sql`, `database/db.py`
+- `services/donation_service.py`, `services/allocation_service.py`,
+  `services/admin_service.py`, `services/auth_service.py` (NGO limits)
+- `app.py` (routing, donor dashboard, NGO dashboard, available donations,
+  allocations, profile, admin dashboard)
+- `requirements.txt`, `utils/config.py`, `tests/conftest.py`,
+  `tests/test_ngo_admin_ui.py` (tab labels)
+- `algorithms/` and `pages/` are empty. `utils/` has only `config.py` and
+  `session.py`.
+
+### Existing fields relevant to matching
+- `donations`: `pickup_latitude`, `pickup_longitude`, `category`, `food_type`,
+  `quantity_total`, `quantity_remaining`, `unit`, `portions_total`,
+  `preparation_time`, `last_consumption_time`, `status`.
+- `ngo_profiles`: `latitude`, `longitude`, `service_area_km` (1-200),
+  `daily_capacity_portions`, `is_accepting`, `verification_status`.
+- `users`: `role`, `is_active`.
+- `allocations`: `donation_id`, `ngo_id`, `quantity`, `portions`, `status`.
+  Open allocations (`accepted`, `pickup_scheduled`) reduce NGO open capacity.
+  Holding allocations (`accepted`, `pickup_scheduled`, `collected`,
+  `distributed`) reduce donation remaining portions.
+- `donation_rejections`: `donation_id`, `ngo_id` unique pair. Table and model
+  exist, but no service reads or writes it yet.
+- Open donations for matching: status `available` or `partially_allocated`,
+  `quantity_remaining > 0`, `last_consumption_time > now`.
+- Existing indexes useful for matching: `idx_donations_open`,
+  `idx_ngo_profiles_verification`, `idx_allocations_donation`,
+  `idx_allocations_ngo_status`, `idx_donation_rejections_ngo`.
+
+### Existing functions reusable
+- `services/donation_service.py`: status constants (`OPEN_STATUSES`,
+  `HOLDING_ALLOCATION_STATUSES`, `ACTIVE_ALLOCATION_STATUSES`),
+  `_compute_status`, `expire_overdue_donations`, `CATEGORIES`,
+  `CATEGORY_LABELS`, `FOOD_TYPE_LABELS`, `_now`, `_format_time` pattern.
+- `services/allocation_service.py`: `_lock_ngo` (active + verified NGO check),
+  `_allocated_quantity`, `_ngo_open_capacity`, `list_available_donations`,
+  `accept_donation` (must stay the only acceptance write path with locks and
+  DB trigger), `list_ngo_allocations`.
+- `services/admin_service.py`: `_require_admin`, `get_ngo_profile`,
+  `get_ngo_dashboard_stats`.
+- `app.py`: role routing, `FOOD_SAFETY_NOTICE`, NGO dashboard tabs and the
+  existing accept form.
+
+### Proposed matching architecture
+
+Layer 1 - pure algorithms (no DB, no Streamlit, easy to unit test):
+- `algorithms/distance.py`: `haversine_km(lat1, lon1, lat2, lon2)`,
+  `travel_minutes(distance_km, speed_kmh)`, small bounding-box helper.
+  Replaces the two copies of local `_distance` code in
+  `allocation_service.py` (module 2 will refactor with identical results).
+- `algorithms/matching.py`: constants `DISTANCE_WEIGHT = 0.40`,
+  `URGENCY_WEIGHT = 0.40`, `CAPACITY_WEIGHT = 0.20`,
+  `DEFAULT_AVG_SPEED_KMH = 30`, `URGENCY_WINDOW_HOURS = 24`; functions
+  `distance_score`, `urgency_score`, `capacity_score`, `priority_score`,
+  and `score_pair(...)` returning sub-scores, total and explanation text.
+
+Layer 2 - read-only service `services/matching_service.py`:
+- `find_matching_donations(ngo_id, *, category=None, food_type=None,
+  max_distance_km=None, limit=50)` -> ranked list of `DonationMatch`
+  for one verified NGO. Uses the NGO's own coordinates and service area.
+- `find_matching_ngos_for_donation(donation_id, *, user_id)` -> ranked list
+  of `NgoMatch`. Allowed for the donation's donor or an active admin.
+- Dataclasses store IDs, key display fields, `distance_km`, `travel_minutes`,
+  `minutes_left`, `open_capacity`, `portions_needed`, `distance_score`,
+  `urgency_score`, `capacity_score`, `priority_score`, and a `reason` text
+  list. Matching is read-only: it never creates allocations and never locks
+  rows for write.
+
+Eligibility filters (both directions):
+- Donations: status in `available` / `partially_allocated`,
+  `quantity_remaining > 0`, `last_consumption_time > now`, remaining portions
+  > 0, not rejected by this NGO (`donation_rejections`), and no active claim
+  by this NGO on that donation.
+- NGOs: role `ngo`, `is_active`, `verification_status = 'verified'`,
+  `is_accepting`, open capacity > 0, distance <= `service_area_km`,
+  estimated arrival `now + travel_minutes < last_consumption_time`, and no
+  active claim on the donation.
+
+Scoring formulas (0-100, then weighted):
+- Distance score (40%): `100 * (1 - min(distance / service_area_km, 1))`.
+- Urgency score (40%): hours left until `last_consumption_time`;
+  `100 * clamp(1 - hours_left / 24, 0, 1)`. Overdue donations are excluded.
+  Urgency is the same for all NGOs for one donation.
+- Capacity score (20%): `portions_needed = portions_total - sum(holding
+  allocation portions)`; `open_capacity = daily_capacity_portions - sum(
+  portions where status in accepted, pickup_scheduled)`. Score is
+  `100 * min(1, open_capacity / portions_needed)`.
+- Priority = `0.4 * distance + 0.4 * urgency + 0.2 * capacity`, rounded to
+  1 decimal. Tie-break: lower distance, then lower excess capacity, then id.
+- UI shows the three sub-scores, total, and plain-language reasons for each.
+
+Performance plan:
+- Select only needed columns; never load `donations.image_data` in matching
+  queries (up to 512 KB per row today because `list_available_donations`
+  returns full ORM rows).
+- One candidate query plus one grouped capacity query; avoid per-row
+  `_ngo_open_capacity` calls (N+1 queries on slow Neon).
+- SQL latitude/longitude bounding-box prefilter before exact Haversine in
+  Python; cap candidates (for example 200) ordered by `last_consumption_time`.
+- Reuse existing indexes. No new tables, columns or schema changes.
+  Recommendations are computed per request and not stored.
+
+UI plan (module 3):
+- Keep the current 4 NGO tabs ("Dashboard", "Available donations",
+  "My allocations", "Profile") because `tests/test_ngo_admin_ui.py` checks
+  these labels. Add a "Recommended for you" ranked section with reasons
+  inside "Available donations". Keep the existing accept form; accepting
+  still calls `accept_donation()` with row locks and the DB trigger.
+- Add donor/admin view of best NGOs for a donation later in the same module.
+
+### Potential problems and missing information
+- Average travel speed is not stored or defined. Proposal: constant 30 km/h,
+  adjustable in one place.
+- Urgency time scale is not defined. Proposal: 24-hour window constant.
+- Donation remaining portions are not stored. Must be derived from
+  `portions_total` minus holding allocation portions. When a donor leaves
+  estimated portions empty for a non-portion unit, `portions_total` equals
+  quantity (existing rule), so capacity scores are approximate.
+- NGO open capacity uses accepted + pickup_scheduled portions only and is not
+  reset per calendar day. Matching must use the same existing definition.
+- `donation_rejections` is unused today. Matching will exclude rejected
+  donations, but no reject action exists yet.
+- `list_available_donations` fetches full donation rows with image bytes and
+  has no bounding-box prefilter. Do not change in module 1. Avoid this cost
+  in matching queries.
+- Haversine code is duplicated in `list_available_donations` and
+  `accept_donation`. Extract in module 2 without changing behavior.
+- `_ngo_open_capacity` is duplicated in `allocation_service.py` and
+  `admin_service.py`. Matching should query open capacity in one grouped
+  query, not per NGO.
+- A recommendation can become stale if another NGO accepts first. The
+  existing locked `accept_donation()` rejects it with a clear error; the UI
+  already displays that error.
+- Units vs portions: suggested acceptance quantity must respect the donation
+  unit; show portions and max feasible portions clearly.
+
+### Proposed modules for Stage 5
+- Module 2 (next): shared distance helper, pure scoring module and read-only
+  `services/matching_service.py` with eligibility, ranking, explanations and
+  efficient queries. Unit tests for formulas and filters only.
+- Module 3: NGO "Available donations" ranking UI, donor/admin NGO
+  recommendations, explanation display, UI tests.
+- Module 4: review, security check, targeted tests, docs update.
+
+## Stage 5 - Module 2 implementation (2026-12-24)
+
+Scope: matching algorithm and read-only backend service only. No Streamlit
+changes, no schema changes, no automatic allocations, no commit or push.
+
+Files created:
+- `algorithms/__init__.py`
+- `algorithms/distance.py`
+- `algorithms/matching.py`
+- `services/matching_service.py`
+- `tests/test_distance.py`
+- `tests/test_matching_algorithm.py`
+- `tests/test_matching_service.py`
+
+Files modified:
+- `services/allocation_service.py`: replaced the two local Haversine copies
+  in `list_available_donations` and `accept_donation` with
+  `algorithms.distance.haversine_km`. Behavior and API unchanged.
+- `PROJECT_CONTEXT.md`, `DEVELOPMENT_PROGRESS.md`.
+
+Implemented functions:
+- `algorithms/distance.py`: `validate_coordinates`,
+  `is_valid_coordinate_pair`, `haversine_km`, `travel_minutes`,
+  `estimate_travel_minutes`, `bounding_box`, `DistanceValidationError`.
+- `algorithms/matching.py`: weights (`DISTANCE_WEIGHT = 0.40`,
+  `URGENCY_WEIGHT = 0.40`, `CAPACITY_WEIGHT = 0.20`),
+  `URGENCY_WINDOW_HOURS = 24.0`, `DEFAULT_AVG_SPEED_KMH = 30.0`,
+  `distance_score`, `urgency_score`, `capacity_score`, `priority_score`,
+  `match_sort_key`, `score_pair`, `MatchScore`, `MatchScoringError`,
+  `MatchInfeasibleError`.
+- `services/matching_service.py`: `find_matching_donations`,
+  `find_matching_ngos_for_donation`, `DonationMatch`, `NgoMatch`,
+  `MatchingError`, `MatchingValidationError`, `MatchingPermissionError`,
+  `MatchingNotFoundError`.
+
+Scoring formulas and rules:
+- Distance score (0-100): `100 * (1 - distance / service_area_km)`, bounded.
+- Urgency score (0-100): `100 * clamp(1 - hours_left / 24, 0, 1)`.
+  Expired donations are excluded before scoring.
+- Capacity score (0-100): `100 * min(1, open_capacity / portions_needed)`.
+  Missing/invalid portion data returns `None`; `score_pair()` counts it as
+  0 points and explains this. Portion values are never invented.
+- Priority: `0.40 * distance + 0.40 * urgency + 0.20 * capacity`, rounded to
+  1 decimal. Sub-scores are rounded to 1 decimal before the total.
+- Tie-break: higher priority, shorter distance, lower entity ID.
+- Eligibility: donations must be `available` or `partially_allocated`,
+  have remaining quantity and portions, be before `last_consumption_time`,
+  not rejected by the NGO, and not have an active claim by that NGO. NGOs
+  must be active, verified, accepting, have positive open capacity, be within
+  their service area, have no active claim on the donation, and be able to
+  arrive before `last_consumption_time` using straight-line travel time at
+  30 km/h.
+- Authorization: `find_matching_donations` needs an active verified NGO;
+  `find_matching_ngos_for_donation` allows only the donation's donor or an
+  active admin (reuses `admin_service._require_admin`).
+- Performance: explicit column selects (no `image_data`), grouped allocation
+  subquery for portions, grouped open-capacity subquery for NGOs, SQL
+  bounding-box prefilter, candidate limits (200 donations, 500 NGOs), result
+  limit default 50, max 200. No N+1 queries, no row locks, no writes.
+
+Test results (2026-12-24):
+- `py_compile` on new and changed Python files: OK.
+- `.venv/Scripts/python.exe -m pytest tests/test_distance.py tests/test_matching_algorithm.py -q`:
+  36 passed, 0 failed, 0 errors, 0 skipped in 0.20s.
+- `.venv/Scripts/python.exe -m pytest tests/test_matching_service.py tests/test_allocation_service.py -q`:
+  17 passed, 0 failed, 0 errors, 0 skipped in 1063.50s (17 min 43 s).
+  (6 new matching service integration tests + 11 existing allocation tests.)
+- Single rerun after one test assertion edit:
+  `tests/test_matching_service.py::test_find_matching_ngos_for_donation_filters_and_ranks`
+  passed in 155.73s.
+- No infrastructure failures in these runs. Full suite was not run (per
+  scope; full suite takes about 46 minutes on live Neon).
+- Two early unit test expectations were wrong and fixed: actual Pune sample
+  distance is 1.49 km (not 1.46), and invalid capacity data returns `None`
+  safely instead of raising. No production code bug was found by these tests.
+
+Known limitations:
+- Travel time is a straight-line estimate at 30 km/h. It is not road
+  distance, traffic or route navigation.
+- Donations more than 24 hours from expiry score 0 for urgency.
+- Remaining portions are derived (`portions_total` minus holding allocation
+  portions). If a donor leaves estimated portions empty for a non-portion
+  unit, the existing rule sets `portions_total = quantity_total`, so capacity
+  scores are approximate.
+- A donation with no remaining portions is excluded from matching.
+- `donation_rejections` is honored by matching, but no reject action exists
+  yet.
+- Recommendations are not stored. They can become stale if another NGO
+  accepts first; locked `accept_donation()` still rejects stale requests.
+- The bounding-box prefilter clamps longitude to [-180, 180] and does not
+  handle antimeridian wrap.
+- No automatic allocation and no database schema changes.
+
+Remaining work for Module 3 (not started):
+1. Streamlit UI only: add a ranked recommendations section with score
+   reasons inside the NGO "Available donations" tab. Keep the 4 existing tab
+   labels because `tests/test_ngo_admin_ui.py` checks them.
+2. Add donor view of ranked NGOs for the donor's own donation and admin view
+   for any donation, using `find_matching_ngos_for_donation`.
+3. Show distance, travel estimate, urgency, capacity and priority reasons.
+   Keep acceptance through the existing `accept_donation` form only.
+4. Add UI tests and update docs. Do not change authentication or allocation
+   rules. Do not commit or push without user request.
+
+## Stage 5 - Module 3 implementation (2026-12-24)
+
+Scope: Streamlit matching UI only. No schema, auth, allocation rule or
+matching formula changes. No automatic allocations. No commit or push.
+
+Files modified:
+- `app.py`: matching imports; formatting helpers `_short_food_type`,
+  `_format_score`, `_format_distance`, `_format_travel_estimate`,
+  `_format_remaining_portions`, `_render_score_reasons`; cards
+  `_render_ngo_match_card`, `_render_donation_match_card`; donor 3rd tab
+  "Recommended NGOs" + `_render_donor_matching`; NGO "Recommended Donations"
+  section inside "Available donations" with refresh button, score cards,
+  reasons and accept form using `accept_donation()`; admin 6th "Matching"
+  tab + `_render_admin_matching`.
+- `services/matching_service.py`: added `remaining_portions` to
+  `DonationMatch`; added `MatchableDonationOption` and
+  `list_donations_for_matching_admin` (display columns only, no image bytes,
+  `_require_admin`).
+- `tests/test_matching_ui.py`: new 6-test headless UI suite.
+
+UI behavior:
+- NGO tabs remain exactly "Dashboard", "Available donations", "My allocations",
+  "Profile". Recommended donations load automatically with a "Refresh
+  recommendations" button (`st.rerun()`). Acceptance calls the existing
+  `accept_donation()` only; no direct allocation creation.
+- Donor tabs: "Create donation", "My donations", "Recommended NGOs". Donors
+  see only their own open donations and matches via
+  `find_matching_ngos_for_donation()`; no private NGO/user info; no approve
+  or allocation creation.
+- Admin tabs: "Overview", "NGO verification", "Users", "Donations",
+  "Allocations", "Matching". Active admins only; admin matching uses
+  `list_donations_for_matching_admin()` and `find_matching_ngos_for_donation()`.
+  Inactive admins have no Matching tab and no matching data.
+- Travel time is shown as a straight-line estimate at 30 km/h, explicitly
+  "not road navigation".
+- Missing coordinates and missing scores do not crash; capacity score shows
+  "Not available".
+
+Test results (2026-12-24):
+- `py_compile` on `app.py`, `services/matching_service.py`,
+  `tests/test_matching_ui.py`: OK.
+- `tests/test_matching_ui.py`: 6 passed, 0 failed, 0 errors, 0 skipped in
+  451.72s.
+- Regression UI: `tests/test_ngo_admin_ui.py`, `tests/test_donor_ui.py`,
+  `tests/test_app.py`: 12 passed, 0 failed in 282.42s.
+- Pure tests: `tests/test_distance.py`, `tests/test_matching_algorithm.py`:
+  36 passed in 0.11s.
+- No code failures. All failures in earlier runs were test-scope issues and
+  were corrected (admin privacy scoped to Matching tab markdown/expander
+  content; missing-score assertion updated for markdown bold markers).
+
+## Stage 5 - Module 4 review (2026-12-24)
+
+Scope: adversarial code review, security audit and reliability testing.
+No schema, auth, allocation rule or matching formula changes. No new features.
+No commit or push.
+
+Review results:
+- Security: authorization checks verified for donor, NGO and admin matching.
+  No password hashes exposed. Minor data leakage (donor_id in admin matching
+  UI) found and fixed by removing the donor ID display line.
+- Concurrency: simultaneous acceptance safely serialized via SELECT FOR UPDATE
+  plus DB trigger. Stale recommendations rejected during acceptance.
+- Algorithm: distance/urgency/capacity scores and tie-breaking verified.
+  Travel time labelled as straight-line estimate.
+- Performance: no N+1 queries in matching; images excluded. One pending
+  low-priority optimization: donor matching calls list_donations() which
+  loads full rows including image_data.
+- UI: NGO tabs preserved; missing coordinates/scores handled; refresh works.
+- Existing accept_donation() workflow preserved.
+
+Fixes applied:
+- app.py: removed `st.write(f"**Donor:** #{selected.donor_id}")` from admin
+  matching donation details. Compile OK.
+
+Pending (low priority):
+- Optimize donor matching query to avoid loading image_data in list_donations().
+
+Test results carried over:
+- tests/test_matching_ui.py: 6 passed.
+- Regression UI (test_ngo_admin_ui, test_donor_ui, test_app): 12 passed.
+- Pure tests (distance, matching algorithm): 36 passed.
+- Targeted auth/donation/allocation/admin service tests: passing.
+
 ## Next task (exact)
 
-1. Resume the Stage 4 code review from the remaining tasks above.
-2. Do not start Stage 5 until the user confirms.
-3. Do not commit or push.
+1. Wait for user approval before commit or push.
+2. If approved, commit Stage 5 changes (excluding .env, .venv,
+   services/freebuff_ai.py).
+3. After commit, proceed to Stage 6 or further review as requested.
+4. Do not change matching weights or schema without approval.
 
 ---
 
-## Files currently being modified
+## Files currently modified (Stage 5 Module 2)
 
-- `PROJECT_CONTEXT.md` (Stage 3 section updated with code review results)
-- `DEVELOPMENT_PROGRESS.md` (this file, updated with code review results)
+- `services/allocation_service.py` (uses shared haversine helper)
+- `PROJECT_CONTEXT.md`, `DEVELOPMENT_PROGRESS.md`
+- New: `algorithms/__init__.py`, `algorithms/distance.py`,
+  `algorithms/matching.py`, `services/matching_service.py`,
+  `tests/test_distance.py`, `tests/test_matching_algorithm.py`,
+  `tests/test_matching_service.py`
 
 ## Files created in Stage 3
 

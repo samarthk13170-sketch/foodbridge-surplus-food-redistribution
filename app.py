@@ -71,6 +71,13 @@ from services.admin_service import (
     toggle_user_active,
     update_ngo_profile,
 )
+from services.matching_service import (
+    MatchingError,
+    find_matching_donations,
+    find_matching_ngos_for_donation,
+    list_donations_for_matching_admin,
+    list_donations_for_matching_donor,
+)
 from database.models import Donation
 from utils.session import (
     get_signed_in_user,
@@ -377,11 +384,15 @@ def _render_donor_dashboard(user) -> None:
     st.subheader(profile.organization_name)
     st.success("Your donor account is active.")
 
-    create_tab, list_tab = st.tabs(["Create donation", "My donations"])
+    create_tab, list_tab, match_tab = st.tabs([
+        "Create donation", "My donations", "Recommended NGOs"
+    ])
     with create_tab:
         _render_create_donation(user)
     with list_tab:
         _render_my_donations(user)
+    with match_tab:
+        _render_donor_matching(user)
 
 
 FOOD_SAFETY_NOTICE = (
@@ -402,6 +413,242 @@ def _format_time(value: datetime | None) -> str:
     if value is None:
         return "-"
     return value.astimezone().strftime("%d %b %Y, %I:%M %p")
+
+
+def _short_food_type(food_type: str | None) -> str:
+    value = (food_type or "").strip().lower()
+    if value == "vegetarian":
+        return "Veg"
+    if value == "non_vegetarian":
+        return "Non-Veg"
+    return value.replace("_", " ").title() or "-"
+
+
+def _format_score(value) -> str:
+    if value is None:
+        return "Not available"
+    try:
+        return f"{float(value):.1f} / 100"
+    except (TypeError, ValueError):
+        return "Not available"
+
+
+def _format_distance(value) -> str:
+    if value is None:
+        return "Not available"
+    try:
+        return f"{float(value):.2f} km"
+    except (TypeError, ValueError):
+        return "Not available"
+
+
+def _format_travel_estimate(minutes) -> str:
+    if minutes is None:
+        return "Estimate not available"
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError):
+        return "Estimate not available"
+    if value < 1:
+        return (
+            "Less than 1 minute (straight-line estimate at 30 km/h; "
+            "not road navigation)"
+        )
+    return (
+        f"About {value:.0f} minutes (straight-line estimate at 30 km/h; "
+        "not road navigation)"
+    )
+
+
+def _format_remaining_portions(value) -> str:
+    if value is None:
+        return "Not available"
+    try:
+        return f"{float(value):.2f} portions"
+    except (TypeError, ValueError):
+        return "Not available"
+
+
+def _render_score_reasons(reasons, title: str) -> None:
+    st.markdown(f"**{title}**")
+    if not reasons:
+        st.write("Score details are not available.")
+        return
+    for reason in reasons:
+        st.markdown(f"- {reason}")
+
+
+def _render_ngo_match_card(match, rank: int) -> None:
+    score = _format_score(getattr(match, "priority_score", None))
+    header = f"#{rank} - {match.organization_name} - Match score {score}"
+    with st.expander(header, expanded=(rank == 1)):
+        parts = [part for part in (match.city, match.state) if part]
+        location = ", ".join(parts) if parts else "Location not provided"
+        st.write(f"**NGO name:** {match.organization_name}")
+        st.write(f"**Location:** {location}")
+        st.write(f"**Distance:** {_format_distance(match.distance_km)}")
+        st.write(
+            "**Estimated travel time:** "
+            f"{_format_travel_estimate(match.travel_minutes)}"
+        )
+        st.write(
+            "**NGO open capacity:** "
+            f"{_format_remaining_portions(match.open_capacity_portions)}"
+        )
+        st.write(
+            "**Portions needed for this donation:** "
+            f"{_format_remaining_portions(match.portions_needed)}"
+        )
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Match score", score)
+        with col2:
+            st.metric("Distance score", _format_score(getattr(match, "distance_score", None)))
+        with col3:
+            st.metric("Urgency score", _format_score(getattr(match, "urgency_score", None)))
+        with col4:
+            st.metric("Capacity score", _format_score(getattr(match, "capacity_score", None)))
+        _render_score_reasons(
+            getattr(match, "reasons", ()), "Why this NGO is recommended"
+        )
+
+
+def _render_donation_match_card(match, ngo_user_id: int) -> None:
+    score = _format_score(getattr(match, "priority_score", None))
+    header = f"#{match.donation_id} - {match.food_name} - Match score {score}"
+    with st.expander(header, expanded=False):
+        st.write(f"**Food name:** {match.food_name}")
+        st.write(
+            f"**Category:** {CATEGORY_LABELS.get(match.category, match.category)}"
+        )
+        st.write(f"**Food type:** {_short_food_type(match.food_type)}")
+        unit_label = UNIT_LABELS.get(match.unit, match.unit)
+        st.write(f"**Available quantity:** {match.quantity_remaining} {unit_label}")
+        st.write(
+            "**Remaining portions:** "
+            f"{_format_remaining_portions(getattr(match, 'remaining_portions', None))}"
+        )
+        st.write(f"**Pickup location:** {match.pickup_address}")
+        st.write(f"**Distance:** {_format_distance(match.distance_km)}")
+        st.write(
+            "**Estimated travel time:** "
+            f"{_format_travel_estimate(match.travel_minutes)}"
+        )
+        st.write(f"**Last consumption time:** {_format_time(match.last_consumption_time)}")
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Match score", score)
+        with col2:
+            st.metric("Distance score", _format_score(getattr(match, "distance_score", None)))
+        with col3:
+            st.metric("Urgency score", _format_score(getattr(match, "urgency_score", None)))
+        with col4:
+            st.metric("Capacity score", _format_score(getattr(match, "capacity_score", None)))
+        _render_score_reasons(getattr(match, "reasons", ()), "Why this score?")
+
+        max_quantity = float(match.quantity_remaining)
+        with st.form(f"match_accept_form_{match.donation_id}"):
+            qty = st.number_input(
+                "Quantity to accept",
+                min_value=0.01,
+                max_value=max_quantity,
+                value=max_quantity,
+                step=0.5,
+                format="%.2f",
+                key=f"match_accept_qty_{match.donation_id}",
+            )
+            portions = st.number_input(
+                "Estimated portions (optional)",
+                min_value=0.01,
+                max_value=9999999.99,
+                value=None,
+                step=1.0,
+                format="%.2f",
+                key=f"match_accept_portions_{match.donation_id}",
+            )
+            submitted = st.form_submit_button(
+                f"Accept recommended donation #{match.donation_id}",
+                type="primary",
+            )
+        if submitted:
+            try:
+                allocation = accept_donation(
+                    ngo_id=ngo_user_id,
+                    donation_id=match.donation_id,
+                    quantity=qty,
+                    portions=portions if portions else None,
+                )
+            except (
+                AllocationError,
+                AllocationPermissionError,
+                AllocationStateError,
+                AllocationValidationError,
+            ) as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error(
+                    "The donation could not be accepted. Please try again."
+                )
+            else:
+                st.success(f"Donation accepted (allocation #{allocation.id}).")
+                st.rerun()
+
+
+def _render_donor_matching(user) -> None:
+    st.markdown("**Best-matched NGOs**")
+    st.info(
+        "Matching is a recommendation only. It does not create an allocation. "
+        "NGOs still choose to accept donations under the normal rules."
+    )
+
+    try:
+        donations = list_donations_for_matching_donor(user.id)
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+
+    open_donations = [
+        donation
+        for donation in donations
+        if donation.status in ("available", "partially_allocated")
+        and donation.quantity_remaining > 0
+    ]
+    if not open_donations:
+        st.info("You have no open donations to match.")
+        return
+
+    labels = {
+        donation.id: (
+            f"#{donation.id} - {donation.food_name} - "
+            f"{donation.quantity_remaining} {donation.unit} remaining"
+        )
+        for donation in open_donations
+    }
+    selected_id = st.selectbox(
+        "Select your donation",
+        options=list(labels),
+        format_func=lambda value: labels[value],
+        key="donor_match_donation",
+    )
+    find_clicked = st.button("Find matching NGOs", key="donor_match_find")
+    if not find_clicked:
+        return
+
+    try:
+        matches = find_matching_ngos_for_donation(selected_id, user.id)
+    except MatchingError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+
+    if not matches:
+        st.info("No eligible NGOs match this donation right now.")
+        return
+    st.caption(f"{len(matches)} eligible NGO(s) found, ranked by priority score.")
+    for rank, match in enumerate(matches, start=1):
+        _render_ngo_match_card(match, rank)
 
 
 def _render_create_donation(user) -> None:
@@ -1020,6 +1267,42 @@ def _render_ngo_available_donations(user) -> None:
         "Maximum distance (km)", min_value=5, max_value=100, value=50, key="ngo_max_distance"
     )
 
+    st.divider()
+    st.markdown("**Recommended Donations**")
+    st.caption(
+        "Ranked by priority score: 40% distance, 40% urgency and 20% capacity. "
+        "Travel time is a straight-line estimate only, not road navigation. "
+        "Matching is a recommendation only; accepting still uses the normal "
+        "allocation rules."
+    )
+    if st.button("Refresh recommendations", key="ngo_refresh_recommendations"):
+        st.rerun()
+    try:
+        recommendations = find_matching_donations(
+            user.id,
+            category=None if category_filter == "All" else category_filter,
+            food_type=None if food_type_filter == "All" else food_type_filter,
+            max_distance_km=max_distance,
+        )
+    except MatchingError as exc:
+        st.error(str(exc))
+        recommendations = []
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        recommendations = []
+
+    if not recommendations:
+        st.info("No matching donations are available for your NGO right now.")
+    else:
+        st.caption(
+            f"{len(recommendations)} recommended donation(s), highest priority first."
+        )
+        for match in recommendations:
+            _render_donation_match_card(match, user.id)
+
+    st.divider()
+    st.markdown("**All available donations**")
+
     try:
         donations = list_available_donations(
             user.id,
@@ -1290,7 +1573,8 @@ def _render_admin_dashboard(user) -> None:
     st.success("Administrator account is active.")
 
     tabs = st.tabs([
-        "Overview", "NGO verification", "Users", "Donations", "Allocations"
+        "Overview", "NGO verification", "Users", "Donations", "Allocations",
+        "Matching",
     ])
     with tabs[0]:
         _render_admin_overview(user)
@@ -1302,6 +1586,8 @@ def _render_admin_dashboard(user) -> None:
         _render_admin_donations(user)
     with tabs[4]:
         _render_admin_allocations(user)
+    with tabs[5]:
+        _render_admin_matching(user)
 
 
 def _render_admin_overview(user) -> None:
@@ -1628,6 +1914,90 @@ def _render_admin_allocations(user) -> None:
                 st.write(f"**Distributed at:** {_format_time(a.distributed_at)}")
             if a.cancellation_reason:
                 st.write(f"**Cancellation reason:** {a.cancellation_reason}")
+
+
+def _render_admin_matching(user) -> None:
+    st.markdown("**Donation matching**")
+    st.info(
+        "Matching is a recommendation only. It does not create an allocation. "
+        "Only active, verified and eligible NGOs are shown."
+    )
+    try:
+        donations = list_donations_for_matching_admin(user.id)
+    except (MatchingError, AdminError) as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+
+    if not donations:
+        st.info("No open donations are available for matching right now.")
+        return
+
+    labels = {
+        donation.donation_id: (
+            f"#{donation.donation_id} - {donation.food_name} - "
+            f"{donation.quantity_remaining} {donation.unit} - "
+            f"{STATUS_LABELS.get(donation.status, donation.status)}"
+        )
+        for donation in donations
+    }
+    selected_id = st.selectbox(
+        "Select a donation",
+        options=list(labels),
+        format_func=lambda value: labels[value],
+        key="admin_match_donation",
+    )
+    selected = next(
+        (donation for donation in donations if donation.donation_id == selected_id),
+        None,
+    )
+    if selected is None:
+        st.info("Select a donation to inspect matching NGOs.")
+        return
+
+    st.markdown("**Donation details**")
+    st.write(f"**Donation:** #{selected.donation_id} - {selected.food_name}")
+    st.write(f"**Status:** {STATUS_LABELS.get(selected.status, selected.status)}")
+    st.write(
+        f"**Category:** {CATEGORY_LABELS.get(selected.category, selected.category)} | "
+        f"**Food type:** {_short_food_type(selected.food_type)}"
+    )
+    unit_label = UNIT_LABELS.get(selected.unit, selected.unit)
+    st.write(
+        f"**Quantity:** {selected.quantity_remaining} remaining of "
+        f"{selected.quantity_total} {unit_label}"
+    )
+    st.write(f"**Listed portions:** {selected.portions_total} portions")
+    st.write(
+        f"**Last consumption:** {_format_time(selected.last_consumption_time)}"
+    )
+    st.write(f"**Pickup address:** {selected.pickup_address}")
+
+    if not st.button("Show matching NGOs", key="admin_match_find"):
+        st.caption(
+            "Click 'Show matching NGOs' to see ranked eligible NGOs for this donation."
+        )
+        return
+
+    try:
+        matches = find_matching_ngos_for_donation(selected.donation_id, user.id)
+    except (MatchingError, AdminError) as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+
+    st.divider()
+    st.markdown("**Ranked eligible NGOs**")
+    if not matches:
+        st.info("No eligible NGOs match this donation right now.")
+        return
+    st.caption(f"{len(matches)} eligible NGO(s) found, ranked by priority score.")
+    for rank, match in enumerate(matches, start=1):
+        _render_ngo_match_card(match, rank)
 
 
 def _render_home(user) -> None:

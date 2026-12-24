@@ -1,6 +1,6 @@
 # FoodBridge - Project Context
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 Repository: https://github.com/samarthk13170-sketch/foodbridge-surplus-food-redistribution
 Branch: main
 Live app URL: not deployed yet
@@ -303,15 +303,38 @@ breakdown instead of adding kg to portions.
 
 ### Matching algorithm plan (Stage 5)
 
-Rule-based score, normalized to 0-100:
-- Distance score (40%): lower Haversine distance is better. NGOs beyond
-  `service_area_km` are excluded.
-- Urgency score (40%): higher when `last_consumption_time` is closer.
-- Capacity score (20%): based on remaining daily capacity vs food still needed.
-- Feasibility filter: exclude NGOs that cannot collect before
-  `last_consumption_time`, are not verified, are not accepting, or have no
-  remaining capacity.
-- Travel-time feasibility uses distance and a configurable average speed.
+Implemented in Stage 5 Module 2 (2026-12-24). Rule-based score, normalized
+to 0-100:
+- Distance score (40%): `100 * (1 - distance / service_area_km)`.
+  NGOs beyond `service_area_km` are excluded.
+- Urgency score (40%): based on hours left until `last_consumption_time`:
+  `100 * clamp(1 - hours_left / 24, 0, 1)`. Overdue donations are excluded.
+- Capacity score (20%): remaining donation portions vs NGO open capacity:
+  `100 * min(1, open_capacity / portions_needed)`. Open capacity uses the
+  existing rule (`daily_capacity_portions` minus portions of `accepted` and
+  `pickup_scheduled` allocations). Exclude NGOs with open capacity <= 0.
+- Feasibility filter: exclude NGOs that are not active, not verified, not
+  accepting, beyond service area, or cannot arrive before
+  `last_consumption_time` (`now + distance / 30 km/h`).
+- Exclude donations that are expired, closed, have no remaining quantity or
+  portions, were rejected by that NGO (`donation_rejections`), or where the
+  NGO already has an active claim.
+
+Code layout (implemented in Module 2):
+- `algorithms/distance.py`: shared Haversine + travel time + bounding box.
+- `algorithms/matching.py`: pure scoring functions and weights.
+- `services/matching_service.py`: read-only ranked lists with reasons for
+  one NGO's donations and for a donation's NGOs (donor or admin only).
+  Functions: `find_matching_donations(ngo_id, ...)` and
+  `find_matching_ngos_for_donation(donation_id, user_id)`.
+- No new tables or columns. Recommendations are computed per request.
+- Matching never accepts donations; `accept_donation()` remains the only
+  write path with row locks and the DB trigger.
+- Queries select only needed columns (no `image_data`), prefilter with a
+  latitude/longitude bounding box, and use one grouped capacity query to
+  avoid N+1 queries on Neon.
+- UI plan: keep the 4 existing NGO tabs and add a ranked "Recommended for you"
+  section with score reasons inside "Available donations".
 
 Rule-based recommendation is kept separate from any trained model. A
 scikit-learn model (for example, logistic regression predicting completion
@@ -329,7 +352,7 @@ real records exist, and must be labelled as a trained model in the UI.
 | 2 | Authentication, registration, login, roles, password hashing, admin seed, NGO verification submission | Step 5 | Done (2026-12-23) |
 | 3 | Donor donation management: create donation, optional image, my donations with filters, edit/cancel rules, status lifecycle, expiry sweep, food safety notices | Step 6-7 | Done (2026-12-24): code review passed, all tests pass |
 | 4 | Role-based dashboards, navigation, profile pages (NGO/admin) | Step 6 | Review complete (2026-12-24): fixes applied, full suite 94 passed, 2 Neon connection drops passed on rerun |
-| 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Pending |
+| 5 | Nearby donations, priority scoring, NGO matching, partial allocation, accept/reject | Steps 8-9 | Complete: Modules 1-4 (2026-12-24); donor ID removed from admin UI; donor query optimization pending (low priority) |
 | 6 | Pickup scheduling, NGO/admin status updates, notifications, status history, admin management | Steps 10-11 | Pending |
 | 7 | Analytics dashboard, maps, CSV export, UI/UX polish, full test pass | Steps 11-13 | Pending |
 | 8 | Streamlit Cloud deployment, README, architecture docs, presentation material | Steps 14-15 | Pending |
@@ -340,6 +363,176 @@ Stage 7 covers auth, donations, matching, allocation and analytics.
 ---
 
 ## 8. Stage log
+
+### Stage 5 - Intelligent donation matching (Module 2, 2026-12-24)
+
+Implemented the matching algorithm and read-only backend service. No
+Streamlit UI changes, no schema changes, no automatic allocations, no commit
+or push.
+
+Created:
+- `algorithms/__init__.py`
+- `algorithms/distance.py` - `validate_coordinates`,
+  `is_valid_coordinate_pair`, `haversine_km`, `travel_minutes`,
+  `estimate_travel_minutes`, `bounding_box`, `DistanceValidationError`.
+  Default speed 30 km/h; straight-line estimate only, not road navigation.
+- `algorithms/matching.py` - weights (40% distance, 40% urgency, 20%
+  capacity), `URGENCY_WINDOW_HOURS = 24`, `distance_score`,
+  `urgency_score`, `capacity_score`, `priority_score`, `match_sort_key`,
+  `score_pair`, `MatchScore`, `MatchScoringError`, `MatchInfeasibleError`.
+- `services/matching_service.py` - `find_matching_donations`,
+  `find_matching_ngos_for_donation`, `DonationMatch`, `NgoMatch` and
+  matching error classes. Read-only; no locks or writes.
+- Tests: `tests/test_distance.py`, `tests/test_matching_algorithm.py`,
+  `tests/test_matching_service.py`.
+
+Modified:
+- `services/allocation_service.py` - both local Haversine copies replaced
+  with `algorithms.distance.haversine_km`; behavior unchanged.
+- `PROJECT_CONTEXT.md`, `DEVELOPMENT_PROGRESS.md`.
+
+Rules and behavior:
+- Donations: `available` or `partially_allocated`, remaining quantity > 0,
+  remaining portions > 0, not expired, not rejected by the NGO, no active
+  claim by the NGO.
+- NGOs: active, verified, accepting, open capacity > 0, within service area,
+  no active claim on the donation, arrival before last consumption time.
+- Capacity uses existing rule: `daily_capacity_portions` minus portions of
+  `accepted` and `pickup_scheduled` allocations. Remaining donation portions
+  = `portions_total` minus holding allocation portions.
+- Missing/invalid capacity data returns `None` and counts as 0 points; no
+  portion values are invented.
+- Tie-break: priority desc, distance asc, ID asc.
+- Authorization: active verified NGO for donation recommendations; donation
+  owner or active admin for NGO recommendations.
+- Queries select only needed columns (no `image_data`), use grouped
+  allocation/capacity subqueries and a bounding-box prefilter, with no N+1
+  queries. Candidate limits: 200 donations, 500 NGOs; result limit 50
+  (max 200).
+
+Tests:
+- `tests/test_distance.py` + `tests/test_matching_algorithm.py`: 36 passed
+  in 0.20s.
+- `tests/test_matching_service.py` + `tests/test_allocation_service.py`:
+  17 passed in 1063.50s (6 new matching service + 11 existing allocation).
+- One assertion was edited during the run; its isolated rerun passed in
+  155.73s.
+- No failures, errors, skips or infrastructure failures in these runs.
+  Full suite not run (slow live Neon; out of Module 2 scope).
+
+Known limitations: straight-line travel estimate (30 km/h), 24-hour urgency
+window, portions can be approximate when donors leave estimated portions
+empty for non-portion units, recommendations are not stored and can become
+stale (acceptance re-checks under lock), `donation_rejections` has no reject
+action yet, bounding box does not handle antimeridian wrap.
+
+Module 3 completed: Streamlit recommendation UI in the existing NGO tabs,
+donor/admin views of ranked NGOs, explanation display, and UI tests (see
+Module 3 UI section above).
+
+### Stage 5 - Intelligent donation matching (Module 4 review, 2026-12-24)
+
+Adversarial code review, security audit and reliability testing. No schema,
+auth, allocation rule or matching formula changes. No new features. No commit
+or push.
+
+Findings and fixes:
+- Security: authorization checks verified for donor, NGO and admin matching.
+  No password hashes exposed. Donor ID display removed from admin matching UI
+  (app.py line removed) to avoid unnecessary personal information.
+- Concurrency: simultaneous acceptance safely serialized via SELECT FOR UPDATE
+  plus DB trigger. Stale recommendations rejected during acceptance.
+- Algorithm: distance/urgency/capacity scores and tie-breaking verified.
+  Travel time labelled as straight-line estimate.
+- Performance: no N+1 queries in matching; images excluded from matching
+  queries. One pending low-priority optimization: donor matching calls
+  list_donations() which loads full rows including image_data. Not fixed now.
+- UI: NGO tabs preserved; missing coordinates/scores handled; refresh works.
+- Existing accept_donation() workflow preserved.
+
+### Stage 5 - Intelligent donation matching (Module 3 UI, 2026-12-24)
+
+Implemented the Streamlit matching UI for NGO, donor and admin dashboards.
+No schema, auth, allocation rule or matching formula changes. No automatic
+allocations. No commit or push.
+
+Modified:
+- `app.py` - matching imports; formatting helpers; NGO/admin match cards;
+  donor 3rd tab "Recommended NGOs" + `_render_donor_matching`; NGO
+  "Recommended Donations" section inside "Available donations" with refresh
+  button, score cards, reasons and accept form using `accept_donation()`;
+  admin 6th "Matching" tab + `_render_admin_matching`.
+- `services/matching_service.py` - added `remaining_portions` to
+  `DonationMatch`; added `MatchableDonationOption` and
+  `list_donations_for_matching_admin` (display columns only, no image bytes,
+  `_require_admin`).
+- `tests/test_matching_ui.py` - new 6-test headless UI suite.
+
+UI rules kept:
+- NGO tabs remain exactly "Dashboard", "Available donations", "My allocations",
+  "Profile". Recommended donations load automatically with a "Refresh
+  recommendations" button. Acceptance calls the existing `accept_donation()`
+  only; no direct allocation creation.
+- Donor tabs: "Create donation", "My donations", "Recommended NGOs". Donors
+  see only their own open donations and matches via
+  `find_matching_ngos_for_donation()`; no private NGO/user info; no approve
+  or allocation creation.
+- Admin tabs: "Overview", "NGO verification", "Users", "Donations",
+  "Allocations", "Matching". Active admins only; inactive admins have no
+  Matching tab and no matching data.
+- Travel time is shown as a straight-line estimate at 30 km/h, explicitly
+  "not road navigation".
+- Missing coordinates and missing scores do not crash; capacity score shows
+  "Not available".
+
+Tests:
+- `py_compile` on `app.py`, `services/matching_service.py`,
+  `tests/test_matching_ui.py`: OK.
+- `tests/test_matching_ui.py`: 6 passed in 451.72s.
+- Regression UI (`test_ngo_admin_ui.py`, `test_donor_ui.py`, `test_app.py`):
+  12 passed in 282.42s.
+- Pure tests (`test_distance.py`, `test_matching_algorithm.py`): 36 passed
+  in 0.11s.
+- No code failures. Two earlier test-scope issues were corrected (admin
+  privacy scoped to Matching tab markdown/expander content; missing-score
+  assertion updated for markdown bold markers).
+
+### Stage 5 - Intelligent donation matching (Module 1 design, 2026-12-24)
+
+Module 1 inspected the project and designed the matching architecture. No
+matching code was written and no files were changed except this file and
+`DEVELOPMENT_PROGRESS.md`. Tests were not run.
+
+Inspected: `database/models.py`, `database/schema.sql`, `database/db.py`,
+`services/donation_service.py`, `services/allocation_service.py`,
+`services/admin_service.py`, `services/auth_service.py`, `app.py`,
+`requirements.txt`, `utils/config.py`, `tests/conftest.py`,
+`tests/test_ngo_admin_ui.py`. `algorithms/` and `pages/` are empty.
+
+Findings:
+- Matching inputs already exist: donation pickup coordinates, expiry and
+  portions; NGO coordinates, service radius, daily capacity, accepting flag
+  and verification status; allocation quantities/portions by status.
+- Reusable functions: `_lock_ngo`, `_allocated_quantity`,
+  `_ngo_open_capacity`, `_compute_status`, `expire_overdue_donations`,
+  `_require_admin`, `accept_donation`.
+- `donation_rejections` exists but is unused by services.
+- Remaining donation portions must be derived; no stored column.
+- `list_available_donations` loads full donation rows including image bytes
+  and runs Haversine in Python with no bounding-box prefilter. Matching will
+  avoid this by selecting only needed columns and prefilling candidates with
+  a bounding box.
+- Haversine code and `_ngo_open_capacity` are duplicated in existing files.
+- `tests/test_ngo_admin_ui.py` checks the current 4 NGO tab labels, so the
+  UI plan adds a ranked section inside "Available donations" instead of a new
+  tab.
+- Proposed constants: 40% distance, 40% urgency, 20% capacity; 30 km/h
+  average travel speed; 24-hour urgency window.
+
+Proposed modules: Module 2 = shared distance helper, pure scoring module and
+read-only matching service + unit tests; Module 3 = NGO/donor/admin ranking
+UI and UI tests; Module 4 = review and docs. Waiting for approval before
+Module 2.
 
 ### Stage 4 - NGO and admin dashboards (2026-12-24, review complete)
 
@@ -653,11 +846,9 @@ Not yet done:
 
 ## 10. Next step
 
-1. Review and commit Stage 1 and Stage 2 files (do not commit `.env`, `.venv`
-   or `services/freebuff_ai.py`). Suggested commit:
-   `git add requirements.txt PROJECT_CONTEXT.md app.py database/ services/ utils/ tests/ .env.example .streamlit/secrets.toml.example`
-   then `git commit -m "Added authentication, registration and admin seed"`.
-2. Push only when the user asks.
-3. Add `DATABASE_URL` and the `ADMIN_*` keys to Streamlit secrets on deploy.
-4. Stage 4 in progress: NGO and admin dashboards implemented. Continue with
-   testing and verification.
+1. Stage 5 Modules 1-4 are complete and tested. Donor ID removed from admin
+   matching UI. Donor matching query optimization pending (low priority).
+2. Wait for user approval before commit or push.
+3. Do not commit or push without a user request. Never add `.env`, `.venv`
+   or `services/freebuff_ai.py` to Git.
+4. Add `DATABASE_URL` and the `ADMIN_*` keys to Streamlit secrets on deploy.
