@@ -12,15 +12,17 @@ This file is the resume checkpoint. On return, read this file and
 Stage 7 - Production readiness, deployment preparation and final integration
 (after Stage 6 - Complete notifications and communication).
 
-Status: Stage 6 complete on disk (notification service, automatic hooks,
-donor/NGO/admin notification UI, targeted tests). Stage 7 complete on disk
-(project audit, security review, reliability fix, README/deployment docs,
-dependency and compile checks, targeted regression tests). No commit, no
-push, no deployment. Waiting for user review and one combined commit/push.
+Status: Stage 6 and Stage 7 are committed and pushed to GitHub (commit
+5962386, origin/main). Neon database initialization (`database/init_db.py`)
+and admin seeding (`database/seed.py`) are done. A final Streamlit Community
+Cloud deployment-readiness audit is complete on disk (2026-12-25). It changed
+`app.py`, `requirements.txt`, `.env.example` and this file. These audit fixes
+are not committed or pushed yet. No live deployment, URL or screenshots
+exist yet.
 
 Stage 5 - Intelligent Donation Matching and Priority Scoring: complete
-(earlier). Commits 78c8d40 and 104461a were Stage 5. No commit or push has
-been done for Stage 6 or Stage 7.
+(earlier). Commits 78c8d40 and 104461a were Stage 5.
+Stage 6 and Stage 7 were committed and pushed in 5962386.
 
 ---
 
@@ -771,17 +773,157 @@ commit, no push, no deployment, no credentials requested.
   user after review.
 - Full test suite was not rerun (live Neon performance and drop rate).
 
+## Deployment-readiness audit - Streamlit Community Cloud (2026-12-25)
+
+Scope: final audit before the first live deployment. No commit, no push, no
+secret printed or modified, no schema change, no business-logic change.
+
+### 1. requirements.txt and Python 3.12
+- `pip install --dry-run` resolved the full `requirements.txt` for CPython
+  3.12 on Linux x86_64 (manylinux wheels, exit code 0). Resolved versions:
+  streamlit 1.69.0, SQLAlchemy 2.1.10, psycopg[binary] 3.3.11, pandas 3.1.2,
+  numpy 2.5.5, plotly 7.3.0, scikit-learn 1.10.0, bcrypt 5.1.0,
+  Pillow 13.0.0, python-dotenv 1.2.4, pytest 9.2.0. All imported
+  third-party modules are listed in `requirements.txt`.
+- Fixed: `streamlit>=1.40` was wrong. `st.datetime_input` needs Streamlit
+  1.52+ and `width="stretch"` on buttons/charts needs 1.51+. Now
+  `streamlit>=1.52`.
+- All 36 project `.py` files parse with Python 3.12 grammar
+  (`ast.parse(..., feature_version=(3, 12))`: 0 errors).
+- `pip check` (local venv): "No broken requirements found."
+- Local venv is Python 3.14.6 with streamlit 1.58.0, SQLAlchemy 2.0.51,
+  psycopg 3.3.10, pandas 3.0.3, plotly 6.7.0. Cloud will install newer
+  majors (list above). Resolution is verified for 3.12; a live run on the
+  newer cloud versions is still pending.
+
+### 2. app.py startup and database error handling
+- `streamlit run app.py` headless on 127.0.0.1: HTTP 200 on `/`,
+  `/_stcore/health` = `ok`, no error in the log.
+- Fixed: when `DATABASE_URL` was missing, submitting the login form raised an
+  unhandled `MissingSettingError`. Added `_show_config_error()` and caught
+  `MissingSettingError` in login and both registration forms (same friendly
+  message as `main()`).
+- Verified with a blank `DATABASE_URL` through Streamlit `AppTest`: no
+  exception, error message "The app is not configured yet. Add DATABASE_URL
+  to the app secrets or to the local .env file."
+- Fixed: replaced all 8 deprecated `use_container_width=True` calls in
+  `app.py` (5 form submit buttons, 2 Plotly charts, 1 button) with
+  `width="stretch"`. Current Streamlit logs a deprecation warning for the old
+  parameter and states it will be removed; the new parameter avoids that.
+
+### 3. Neon PostgreSQL compatibility
+- `database.db.check_connection()` succeeded against Neon (`neondb`,
+  server time returned). First cold connection took 26.56 s; a warm
+  connection took 1.18 s.
+- `database/init_db.py` re-run succeeded: all 8 tables found
+  (`allocations`, `donation_rejections`, `donations`, `donor_profiles`,
+  `ngo_profiles`, `notifications`, `status_history`, `users`), output
+  "FoodBridge schema is ready." It changes no data.
+- Connection settings are suitable for pooled Neon: `postgresql+psycopg://`,
+  `sslmode=require` added for `.neon.tech`, `pool_pre_ping=True`,
+  `pool_recycle=300`, `pool_size=5`, `max_overflow=5`,
+  `connect_timeout=10`, `prepare_threshold=None` (PgBouncer transaction
+  mode). No credentials were printed.
+- Admin seed was done by the user before this audit; not re-run.
+
+### 4. Streamlit secrets
+- `utils/config.py` reads `st.secrets` first (`DATABASE_URL` or
+  `[database] url`), then environment variables / `.env`. A missing secrets
+  file is caught and falls back to `.env`; tested by every `AppTest` run
+  here (no local `secrets.toml` exists).
+- Required keys for cloud: `DATABASE_URL`, `ADMIN_EMAIL`, `ADMIN_FULL_NAME`,
+  `ADMIN_PASSWORD` (the last three are used only by `database/seed.py`).
+- `.streamlit/secrets.toml.example` and `.env.example` contain placeholders
+  only. `.streamlit/secrets.toml`, `.env` and `.venv` are ignored and not
+  tracked.
+- Fixed: `.env.example` still had `channel_binding=require` (Neon rejects
+  it) and an old comment. Removed; it now matches the secrets example.
+
+### 5. Missing files and dependencies
+- All runtime files are tracked at HEAD: `app.py`, `requirements.txt`,
+  `services/*`, `algorithms/*`, `database/*` (`schema.sql`, `models.py`,
+  `db.py`, `init_db.py`, `seed.py`), `utils/*`,
+  `.streamlit/secrets.toml.example`, `README.md`, `PROJECT_CONTEXT.md`.
+- No tracked file imports `services/freebuff_ai.py`. That file is untracked
+  and unchanged; `.env`, `.venv` and `.streamlit/secrets.toml` are not
+  tracked.
+- Empty `assets/` and `pages/` folders are not tracked and not needed.
+- `.streamlit/config.toml` is not needed; defaults are fine.
+
+### 6. GitHub status
+- `HEAD` = `5962386f6578ed653b1fe3e65b37e387717fc8bc` = `origin/main`
+  before this audit. Working tree was clean except untracked
+  `services/freebuff_ai.py`.
+- After this audit, uncommitted modifications: `app.py`, `requirements.txt`,
+  `.env.example`, `DEVELOPMENT_PROGRESS.md`. Nothing is staged.
+
+### Checks run in this audit (2026-12-25)
+- `py_compile` on all runtime modules: OK.
+- Python 3.12 grammar check on 36 files: OK.
+- `pip --dry-run` for CPython 3.12 Linux: exit 0.
+- `streamlit run app.py` smoke check: HTTP 200, health `ok`.
+- `database/init_db.py`: schema ready, 8 tables.
+- Missing-`DATABASE_URL` login check: friendly error, no exception.
+- `tests/test_app.py` (5 tests): every test passed with the final `app.py`,
+  but no single file run was clean because of Neon. Final file run: 4 passed,
+  1 failed (admin landing hit the 45 s `AppTest` timeout on a cold Neon
+  connection), 2 teardown errors (Neon connection drop), 203.16 s. Admin
+  landing passed alone when Neon was warm (57.29 s); NGO landing passed alone
+  in 72.74 s for 2 tests. Earlier file run: 3 passed, 2 Neon failures.
+  Background: `check_connection()` took 26.56 s cold and 1.18 s warm.
+- Not run: the full project test suite and other service/UI tests (only
+  startup, config and changed UI code were in scope).
+
+### Remaining deployment steps (exact)
+1. User commits and pushes the audit fixes from the project root:
+   ```bash
+   git add app.py requirements.txt .env.example DEVELOPMENT_PROGRESS.md
+   git commit -m "chore: deployment readiness fixes for Streamlit Cloud"
+   git push origin main
+   ```
+   Do not add `.env`, `.venv` or `services/freebuff_ai.py`.
+2. Sign in at https://share.streamlit.io with GitHub. Click "Create app".
+   Select repository
+   `samarthk13170-sketch/foodbridge-surplus-food-redistribution`, branch
+   `main`, entry point `app.py`.
+3. Open "Advanced settings" and select Python 3.12. Do not change other
+   settings.
+4. In the app's Settings > Secrets paste these keys with real values (same
+   values as the local `.env`; never share or commit them):
+   `DATABASE_URL` (Neon pooled URL with `sslmode=require`),
+   `ADMIN_EMAIL`, `ADMIN_FULL_NAME`, `ADMIN_PASSWORD`.
+5. Click "Deploy". Do not run `database/init_db.py` or `database/seed.py`
+   again; Neon is already initialized and the admin exists.
+6. Check the live app: login page loads; admin can sign in; admin dashboard
+   loads stats and charts; register a test donor and a test NGO; admin
+   approves the NGO; donor posts a donation; NGO sees it under recommended
+   donations and accepts it; notifications appear; log out works.
+7. If the page shows "The app is not configured yet", check the secret name
+   `DATABASE_URL` (exact spelling) in Settings > Secrets. If it shows "The
+   database is not reachable right now", check the Neon project state, the
+   pooled host name and the Neon usage limits.
+8. After a real deployment, optionally add real screenshots to `README.md`
+   and record the live URL in this file. Do not invent URLs, screenshots or
+   numbers.
+
+### Deployment risks still open
+- No live Streamlit Community Cloud run yet. Cloud will install newer
+  package majors than the local venv (see section 1).
+- Neon free tier can cold-start slowly (26 s seen) and can drop connections;
+  the app shows friendly error messages, and `AppTest` UI tests with a 45 s
+  timeout can be flaky on a cold database.
+- Images are stored in PostgreSQL (`BYTEA`); large use can hit Neon storage
+  limits.
+
 ## Next task (exact)
 
-1. Wait for the user's review. Nothing is committed or pushed.
-2. The user performs one combined commit and push manually from the VS Code
-   terminal, excluding `.env`, `.venv` and `services/freebuff_ai.py`.
-3. After push: deploy on Streamlit Community Cloud (entry point `app.py`,
-   Python 3.12), add `DATABASE_URL`, `ADMIN_EMAIL`, `ADMIN_FULL_NAME` and
-   `ADMIN_PASSWORD` to Streamlit secrets, run `database/init_db.py` and
-   `database/seed.py` once against Neon, then verify the deployed app
-   (steps in README.md).
-4. Do not invent deployment URLs, screenshots or performance numbers.
+1. User commits and pushes the audit fixes (step 1 above), excluding `.env`,
+   `.venv` and `services/freebuff_ai.py`.
+2. User deploys on Streamlit Community Cloud (steps 2 to 7 above).
+3. Verify the live app and report back. Do not invent deployment URLs,
+   screenshots or performance numbers.
+4. If the audit-fix commit was not pushed before creating the app, Push to
+   `main` triggers a redeploy with the fixes.
 
 ---
 
@@ -937,3 +1079,94 @@ failure was a dropped Neon connection on first connect and passed on retry.
 git add PROJECT_CONTEXT.md DEVELOPMENT_PROGRESS.md app.py services/donation_service.py tests/conftest.py tests/test_donation_service.py tests/test_donor_ui.py
 git commit -m "Added donor donation management"
 ```
+
+---
+
+## Supabase migration, multilingual interface and interactive maps (2026-12-25)
+
+### Goal A - Supabase PostgreSQL migration preparation
+
+Status: Code and documentation complete. Actual migration pending user action.
+
+Completed:
+- `utils/config.py`: `normalize_database_url()` now recognises Supabase hosts
+  (`*.supabase.co`, `*.supabase.com`) and adds `sslmode=require` for them.
+- `database/db.py`: engine settings already cover Supabase pooler timeouts
+  (`pool_pre_ping`, `pool_recycle=300`, `prepare_threshold=None`).
+- `database/init_db.py`: works with Supabase PostgreSQL; applies schema and
+  verifies all 8 tables.
+- `database/schema.sql`: header updated to mention Supabase PostgreSQL.
+- `database/migrate_to_supabase.py`: new script that copies all 8 tables from
+  a source (Neon) to a target (Supabase) database in foreign-key order,
+  resets sequences and compares row counts. Refuses to run when the target
+  already has rows. Masks passwords in error messages.
+- `.env.example` and `.streamlit/secrets.toml.example`: Supabase connection
+  string examples added with port 6543 (transaction pooler) and 5432
+  (session pooler) notes.
+- `requirements.txt`: no new dependency needed; psycopg 3 and SQLAlchemy 2.x
+  already support Supabase PostgreSQL.
+
+Pending (user action required):
+1. Create a Supabase project at https://supabase.com and obtain the pooled
+   connection string (transaction pooler, port 6543, for the app; session
+   pooler, port 5432, for init/migration scripts).
+2. Set `SOURCE_DATABASE_URL` (Neon) and `TARGET_DATABASE_URL` (Supabase) in
+   `.env` or Streamlit secrets.
+3. Run `python database/migrate_to_supabase.py` to copy data.
+4. Update `DATABASE_URL` to the Supabase connection string.
+5. Run `python database/init_db.py` to verify the 8 tables exist on Supabase.
+6. Run `database/seed.py` only if the target has no admin account (a normal
+   migration copies the existing admin).
+
+### Goal B - Multilingual interface (English, Hindi, Marathi)
+
+Status: Complete.
+
+Completed:
+- `utils/i18n.py`: offline translation table with 100+ English to Hindi and
+  Marathi entries. `t(text, language=None)` returns the translation or falls
+  back to English. `LANGUAGES` dict with "en", "hi", "mr".
+- Language selector integrated into the sidebar via `render_language_selector()`.
+  Selection is stored in `st.session_state["ui_language"]`.
+- `app.py`: all UI labels, buttons, forms, error messages and notifications
+  use `t()` for translation. Navigation tabs translate when language changes.
+- `tests/test_i18n.py`: 6 tests, all passing.
+- Fixed AppTest compatibility: removed `format_func` from the donor_type
+  selectbox on the signed-out registration form so widget state reads correctly
+  after language switching. The selectbox label still translates via `t()`.
+- No paid translation API is used. User-generated content (donation names,
+  organization names) is not translated.
+
+### Goal C - Interactive map and location tracking
+
+Status: Complete.
+
+Completed:
+- `utils/maps.py`: Folium map builders for donor pickup locations, NGO
+  locations, NGO service-area circles, allocation pickup tasks and a location
+  picker with browser geolocation support. HTML escaping for safe rendering.
+- `services/map_service.py`: read-only service helpers for verified NGO map
+  data (donor view) and NGO allocation pickup coordinates (NGO view). Role
+  and account checks enforced in the service layer.
+- `tests/test_maps.py`: 7 tests, all passing.
+- Map integrated into app.py for donor, NGO and admin views.
+- No continuous live GPS or live pickup tracking implemented (only browser-
+  assisted one-time location capture via the location picker).
+
+### Test results (2026-12-25)
+
+- `tests/test_i18n.py`: 6 passed.
+- `tests/test_maps.py`: 7 passed.
+- `tests/test_supabase.py`: 7 passed.
+- `py_compile` on all changed files: OK.
+- Application startup: HTTP 200 on 127.0.0.1:8503, health OK.
+- No credentials printed or modified.
+
+### Remaining steps
+
+1. User creates Supabase project and obtains connection string.
+2. User runs migration script with real URLs.
+3. User updates DATABASE_URL to Supabase connection string.
+4. User deploys to Streamlit Community Cloud (see "Remaining deployment
+   steps" section above).
+5. User verifies live app and reports back.

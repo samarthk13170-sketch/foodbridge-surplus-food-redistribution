@@ -23,7 +23,8 @@ def get_engine() -> Engine:
     return create_engine(
         get_database_url(),
         # Check a pooled connection before using it. This handles Neon
-        # scale-to-zero suspensions and dropped network connections.
+        # scale-to-zero suspensions, Supabase pooler timeouts and dropped
+        # network connections.
         pool_pre_ping=True,
         # Recycle connections older than 5 minutes.
         pool_recycle=300,
@@ -32,8 +33,9 @@ def get_engine() -> Engine:
         connect_args={
             "connect_timeout": 10,
             "application_name": "foodbridge",
-            # Neon's pooled endpoint uses PgBouncer in transaction mode.
-            # Disable psycopg 3 automatic prepared statements for safety.
+            # Neon's pooled endpoint and Supabase's transaction pooler
+            # (port 6543) use PgBouncer in transaction mode. Disable psycopg 3
+            # automatic prepared statements for safety.
             "prepare_threshold": None,
         },
     )

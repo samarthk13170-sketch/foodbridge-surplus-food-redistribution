@@ -121,6 +121,7 @@ def test_ngo_recommendations_show_scores_reasons_and_keep_four_tabs(test_account
         "Dashboard",
         "Available donations",
         "My allocations",
+        "Map",
         "Profile",
         "Notifications",
     ]

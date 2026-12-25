@@ -1,5 +1,7 @@
 """Create the FoodBridge tables in the configured cloud PostgreSQL database.
 
+Works with Supabase PostgreSQL and Neon PostgreSQL.
+
 Usage (from the project root):
     python database/init_db.py
 
@@ -91,7 +93,10 @@ def main() -> int:
     except Exception as exc:
         safe_message = hide_password(str(exc), password)
         print(f"Database setup failed: {exc.__class__.__name__}: {safe_message}")
-        print("Check that DATABASE_URL is the pooled Neon connection string.")
+        print(
+            "Check that DATABASE_URL is the pooled Supabase or Neon "
+            "connection string and that the password is correct."
+        )
         return 1
 
     found = {row[0] for row in rows}

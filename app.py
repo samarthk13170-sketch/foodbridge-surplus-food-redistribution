@@ -85,8 +85,20 @@ from services.notification_service import (
     mark_all_notifications_read,
     mark_notification_read,
 )
+from algorithms.distance import haversine_km
 from database.models import Donation
+from services.map_service import (
+    MapPermissionError,
+    list_ngo_allocation_pickups,
+    list_verified_ngos_for_donor,
+)
 from utils.config import MissingSettingError
+from utils.i18n import render_language_selector, t
+from utils.maps import (
+    build_foodbridge_map,
+    render_foodbridge_map,
+    render_location_picker,
+)
 from utils.session import (
     get_signed_in_user,
     has_role,
@@ -115,12 +127,19 @@ def _handle_db_error(exc: SQLAlchemyError) -> None:
     st.error("The database is not reachable right now. Please try again in a moment.")
 
 
+def _show_config_error() -> None:
+    st.error(
+        "The app is not configured yet. Add DATABASE_URL to the app "
+        "secrets or to the local .env file."
+    )
+
+
 def _render_login() -> None:
-    st.subheader("Log in")
+    st.subheader(t("Log in"))
     with st.form("login_form"):
-        email = st.text_input("Email", key="login_email")
-        password = st.text_input("Password", type="password", key="login_password")
-        submitted = st.form_submit_button("Log in", type="primary", use_container_width=True)
+        email = st.text_input(t("Email"), key="login_email")
+        password = st.text_input(t("Password"), type="password", key="login_password")
+        submitted = st.form_submit_button(t("Log in"), type="primary", width="stretch")
 
     if not submitted:
         return
@@ -129,6 +148,8 @@ def _render_login() -> None:
         user = authenticate(email, password)
     except AuthError as exc:
         st.error(str(exc))
+    except MissingSettingError:
+        _show_config_error()
     except SQLAlchemyError as exc:
         _handle_db_error(exc)
     else:
@@ -137,46 +158,45 @@ def _render_login() -> None:
 
 
 def _render_donor_registration() -> None:
-    st.subheader("Register as a food donor")
-    st.caption("Restaurants, hotels, event organizers and others can list surplus food.")
+    st.subheader(t("Register as a food donor"))
+    st.caption(t("Restaurants, hotels, event organizers and others can list surplus food."))
     with st.form("donor_register_form"):
-        st.markdown("**Account**")
+        st.markdown(f"**{t('Account')}**")
         col1, col2 = st.columns(2)
         with col1:
-            full_name = st.text_input("Full name", key="donor_full_name")
-            email = st.text_input("Email", key="donor_email")
+            full_name = st.text_input(t("Full name"), key="donor_full_name")
+            email = st.text_input(t("Email"), key="donor_email")
         with col2:
-            phone = st.text_input("Phone (optional)", key="donor_phone")
+            phone = st.text_input(t("Phone (optional)"), key="donor_phone")
             password = st.text_input(
-                "Password", type="password", key="donor_password", help=PASSWORD_HELP
+                t("Password"), type="password", key="donor_password", help=PASSWORD_HELP
             )
             confirm = st.text_input(
-                "Confirm password", type="password", key="donor_confirm_password"
+                t("Confirm password"), type="password", key="donor_confirm_password"
             )
 
-        st.markdown("**Organization and location**")
+        st.markdown(f"**{t('Organization and location')}**")
         col1, col2 = st.columns(2)
         with col1:
-            organization_name = st.text_input("Organization name", key="donor_org")
+            organization_name = st.text_input(t("Organization name"), key="donor_org")
             donor_type = st.selectbox(
-                "Donor type",
+                t("Donor type"),
                 options=list(DONOR_TYPES),
-                format_func=lambda value: DONOR_TYPE_LABELS.get(value, value),
                 key="donor_type",
             )
             contact_person = st.text_input(
-                "Contact person (optional)", key="donor_contact_person"
+                t("Contact person (optional)"), key="donor_contact_person"
             )
-            city = st.text_input("City", key="donor_city")
+            city = st.text_input(t("City"), key="donor_city")
         with col2:
-            address = st.text_area("Pickup address", key="donor_address", height=100)
-            state = st.text_input("State (optional)", key="donor_state")
-            pincode = st.text_input("Pincode (optional)", key="donor_pincode")
+            address = st.text_area(t("Pickup address"), key="donor_address", height=100)
+            state = st.text_input(t("State (optional)"), key="donor_state")
+            pincode = st.text_input(t("Pincode (optional)"), key="donor_pincode")
 
         col1, col2 = st.columns(2)
         with col1:
             latitude = st.number_input(
-                "Latitude",
+                t("Latitude"),
                 min_value=-90.0,
                 max_value=90.0,
                 value=None,
@@ -188,7 +208,7 @@ def _render_donor_registration() -> None:
             )
         with col2:
             longitude = st.number_input(
-                "Longitude",
+                t("Longitude"),
                 min_value=-180.0,
                 max_value=180.0,
                 value=None,
@@ -199,14 +219,14 @@ def _render_donor_registration() -> None:
             )
 
         submitted = st.form_submit_button(
-            "Create donor account", type="primary", use_container_width=True
+            t("Create donor account"), type="primary", width="stretch"
         )
 
     if not submitted:
         return
 
     if password != confirm:
-        st.error("Passwords do not match.")
+        st.error(t("Passwords do not match."))
         return
 
     try:
@@ -227,56 +247,60 @@ def _render_donor_registration() -> None:
         )
     except ValidationError as exc:
         st.error(str(exc))
+    except MissingSettingError:
+        _show_config_error()
     except SQLAlchemyError as exc:
         _handle_db_error(exc)
     except Exception:
-        st.error("Registration failed. Please try again.")
+        st.error(t("Registration failed. Please try again."))
     else:
         sign_in(user)
         st.rerun()
 
 
 def _render_ngo_registration() -> None:
-    st.subheader("Register as an NGO")
+    st.subheader(t("Register as an NGO"))
     st.caption(
-        "Submit your organization details for verification. An administrator "
-        "reviews the request before your NGO becomes active for matching."
+        t(
+            "Submit your organization details for verification. An administrator "
+            "reviews the request before your NGO becomes active for matching."
+        )
     )
     with st.form("ngo_register_form"):
-        st.markdown("**Account**")
+        st.markdown(f"**{t('Account')}**")
         col1, col2 = st.columns(2)
         with col1:
-            full_name = st.text_input("Full name", key="ngo_full_name")
-            email = st.text_input("Email", key="ngo_email")
+            full_name = st.text_input(t("Full name"), key="ngo_full_name")
+            email = st.text_input(t("Email"), key="ngo_email")
         with col2:
-            phone = st.text_input("Phone (optional)", key="ngo_phone")
+            phone = st.text_input(t("Phone (optional)"), key="ngo_phone")
             password = st.text_input(
-                "Password", type="password", key="ngo_password", help=PASSWORD_HELP
+                t("Password"), type="password", key="ngo_password", help=PASSWORD_HELP
             )
             confirm = st.text_input(
-                "Confirm password", type="password", key="ngo_confirm_password"
+                t("Confirm password"), type="password", key="ngo_confirm_password"
             )
 
-        st.markdown("**Organization and location**")
+        st.markdown(f"**{t('Organization and location')}**")
         col1, col2 = st.columns(2)
         with col1:
-            organization_name = st.text_input("NGO name", key="ngo_org")
+            organization_name = st.text_input(t("NGO name"), key="ngo_org")
             registration_number = st.text_input(
-                "Registration number", key="ngo_registration_number"
+                t("Registration number"), key="ngo_registration_number"
             )
             contact_person = st.text_input(
-                "Contact person (optional)", key="ngo_contact_person"
+                t("Contact person (optional)"), key="ngo_contact_person"
             )
-            city = st.text_input("City", key="ngo_city")
+            city = st.text_input(t("City"), key="ngo_city")
         with col2:
-            address = st.text_area("Organization address", key="ngo_address", height=100)
-            state = st.text_input("State (optional)", key="ngo_state")
-            pincode = st.text_input("Pincode (optional)", key="ngo_pincode")
+            address = st.text_area(t("Organization address"), key="ngo_address", height=100)
+            state = st.text_input(t("State (optional)"), key="ngo_state")
+            pincode = st.text_input(t("Pincode (optional)"), key="ngo_pincode")
 
         col1, col2 = st.columns(2)
         with col1:
             latitude = st.number_input(
-                "Latitude",
+                t("Latitude"),
                 min_value=-90.0,
                 max_value=90.0,
                 value=None,
@@ -288,7 +312,7 @@ def _render_ngo_registration() -> None:
             )
         with col2:
             longitude = st.number_input(
-                "Longitude",
+                t("Longitude"),
                 min_value=-180.0,
                 max_value=180.0,
                 value=None,
@@ -301,7 +325,7 @@ def _render_ngo_registration() -> None:
         col1, col2 = st.columns(2)
         with col1:
             service_area_km = st.number_input(
-                "Service area (km)",
+                t("Service area (km)"),
                 min_value=1.0,
                 max_value=200.0,
                 value=20.0,
@@ -310,7 +334,7 @@ def _render_ngo_registration() -> None:
             )
         with col2:
             daily_capacity = st.number_input(
-                "Daily capacity (meal portions)",
+                t("Daily capacity (meal portions)"),
                 min_value=1.0,
                 value=50.0,
                 step=1.0,
@@ -318,7 +342,7 @@ def _render_ngo_registration() -> None:
             )
 
         verification_details = st.text_area(
-            "Verification details",
+            t("Verification details"),
             height=120,
             key="ngo_verification_details",
             help=(
@@ -328,14 +352,14 @@ def _render_ngo_registration() -> None:
         )
 
         submitted = st.form_submit_button(
-            "Submit NGO registration", type="primary", use_container_width=True
+            t("Submit NGO registration"), type="primary", width="stretch"
         )
 
     if not submitted:
         return
 
     if password != confirm:
-        st.error("Passwords do not match.")
+        st.error(t("Passwords do not match."))
         return
 
     try:
@@ -359,6 +383,8 @@ def _render_ngo_registration() -> None:
         )
     except ValidationError as exc:
         st.error(str(exc))
+    except MissingSettingError:
+        _show_config_error()
     except SQLAlchemyError as exc:
         _handle_db_error(exc)
     except Exception:
@@ -370,14 +396,14 @@ def _render_ngo_registration() -> None:
 
 def _render_auth_page() -> None:
     st.title("🍱 FoodBridge")
-    st.subheader("AI-Powered Surplus Food Identification and Redistribution Platform")
+    st.subheader(t("AI-Powered Surplus Food Identification and Redistribution Platform"))
     st.write(
-        "Connecting food donors with NGOs to reduce food waste and support communities."
+        t("Connecting food donors with NGOs to reduce food waste and support communities.")
     )
     st.divider()
 
     login_tab, donor_tab, ngo_tab = st.tabs(
-        ["Log in", "Register as donor", "Register as NGO"]
+        [t("Log in"), t("Register as donor"), t("Register as NGO")]
     )
     with login_tab:
         _render_login()
@@ -390,10 +416,11 @@ def _render_auth_page() -> None:
 def _render_donor_dashboard(user) -> None:
     profile = user.donor_profile
     st.subheader(profile.organization_name)
-    st.success("Your donor account is active.")
+    st.success(t("Your donor account is active."))
 
-    create_tab, list_tab, match_tab, notifications_tab = st.tabs([
-        "Create donation", "My donations", "Recommended NGOs", "Notifications"
+    create_tab, list_tab, match_tab, map_tab, notifications_tab = st.tabs([
+        t("Create donation"), t("My donations"), t("Recommended NGOs"),
+        t("Map"), t("Notifications"),
     ])
     with create_tab:
         _render_create_donation(user)
@@ -401,6 +428,8 @@ def _render_donor_dashboard(user) -> None:
         _render_my_donations(user)
     with match_tab:
         _render_donor_matching(user)
+    with map_tab:
+        _render_donor_map(user)
     with notifications_tab:
         _render_notifications(user)
 
@@ -494,32 +523,32 @@ def _render_ngo_match_card(match, rank: int) -> None:
     with st.expander(header, expanded=(rank == 1)):
         parts = [part for part in (match.city, match.state) if part]
         location = ", ".join(parts) if parts else "Location not provided"
-        st.write(f"**NGO name:** {match.organization_name}")
-        st.write(f"**Location:** {location}")
-        st.write(f"**Distance:** {_format_distance(match.distance_km)}")
+        st.write(f"**{t('NGO name')}:** {match.organization_name}")
+        st.write(f"**{t('Location')}:** {location}")
+        st.write(f"**{t('Distance')}:** {_format_distance(match.distance_km)}")
         st.write(
-            "**Estimated travel time:** "
+            f"**{t('Estimated travel time')}:** "
             f"{_format_travel_estimate(match.travel_minutes)}"
         )
         st.write(
-            "**NGO open capacity:** "
+            f"**{t('NGO open capacity')}:** "
             f"{_format_remaining_portions(match.open_capacity_portions)}"
         )
         st.write(
-            "**Portions needed for this donation:** "
+            f"**{t('Portions needed for this donation')}:** "
             f"{_format_remaining_portions(match.portions_needed)}"
         )
         col1, col2, col3, col4 = st.columns(4)
         with col1:
-            st.metric("Match score", score)
+            st.metric(t("Match score"), score)
         with col2:
-            st.metric("Distance score", _format_score(getattr(match, "distance_score", None)))
+            st.metric(t("Distance score"), _format_score(getattr(match, "distance_score", None)))
         with col3:
-            st.metric("Urgency score", _format_score(getattr(match, "urgency_score", None)))
+            st.metric(t("Urgency score"), _format_score(getattr(match, "urgency_score", None)))
         with col4:
-            st.metric("Capacity score", _format_score(getattr(match, "capacity_score", None)))
+            st.metric(t("Capacity score"), _format_score(getattr(match, "capacity_score", None)))
         _render_score_reasons(
-            getattr(match, "reasons", ()), "Why this NGO is recommended"
+            getattr(match, "reasons", ()), t("Why this NGO is recommended")
         )
 
 
@@ -527,34 +556,34 @@ def _render_donation_match_card(match, ngo_user_id: int) -> None:
     score = _format_score(getattr(match, "priority_score", None))
     header = f"#{match.donation_id} - {match.food_name} - Match score {score}"
     with st.expander(header, expanded=False):
-        st.write(f"**Food name:** {match.food_name}")
+        st.write(f"**{t('Food name')}:** {match.food_name}")
         st.write(
-            f"**Category:** {CATEGORY_LABELS.get(match.category, match.category)}"
+            f"**{t('Category')}:** {t(CATEGORY_LABELS.get(match.category, match.category))}"
         )
-        st.write(f"**Food type:** {_short_food_type(match.food_type)}")
-        unit_label = UNIT_LABELS.get(match.unit, match.unit)
-        st.write(f"**Available quantity:** {match.quantity_remaining} {unit_label}")
+        st.write(f"**{t('Food type')}:** {_short_food_type(match.food_type)}")
+        unit_label = t(UNIT_LABELS.get(match.unit, match.unit))
+        st.write(f"**{t('Available quantity')}:** {match.quantity_remaining} {unit_label}")
         st.write(
-            "**Remaining portions:** "
+            f"**{t('Remaining portions')}:** "
             f"{_format_remaining_portions(getattr(match, 'remaining_portions', None))}"
         )
-        st.write(f"**Pickup location:** {match.pickup_address}")
-        st.write(f"**Distance:** {_format_distance(match.distance_km)}")
+        st.write(f"**{t('Pickup location')}:** {match.pickup_address}")
+        st.write(f"**{t('Distance')}:** {_format_distance(match.distance_km)}")
         st.write(
-            "**Estimated travel time:** "
+            f"**{t('Estimated travel time')}:** "
             f"{_format_travel_estimate(match.travel_minutes)}"
         )
-        st.write(f"**Last consumption time:** {_format_time(match.last_consumption_time)}")
+        st.write(f"**{t('Last consumption time')}:** {_format_time(match.last_consumption_time)}")
         col1, col2, col3, col4 = st.columns(4)
         with col1:
-            st.metric("Match score", score)
+            st.metric(t("Match score"), score)
         with col2:
-            st.metric("Distance score", _format_score(getattr(match, "distance_score", None)))
+            st.metric(t("Distance score"), _format_score(getattr(match, "distance_score", None)))
         with col3:
-            st.metric("Urgency score", _format_score(getattr(match, "urgency_score", None)))
+            st.metric(t("Urgency score"), _format_score(getattr(match, "urgency_score", None)))
         with col4:
-            st.metric("Capacity score", _format_score(getattr(match, "capacity_score", None)))
-        _render_score_reasons(getattr(match, "reasons", ()), "Why this score?")
+            st.metric(t("Capacity score"), _format_score(getattr(match, "capacity_score", None)))
+        _render_score_reasons(getattr(match, "reasons", ()), t("Why this score?"))
 
         max_quantity = float(match.quantity_remaining)
         with st.form(f"match_accept_form_{match.donation_id}"):
@@ -605,10 +634,12 @@ def _render_donation_match_card(match, ngo_user_id: int) -> None:
 
 
 def _render_donor_matching(user) -> None:
-    st.markdown("**Best-matched NGOs**")
+    st.markdown(f"**{t('Best-matched NGOs')}**")
     st.info(
-        "Matching is a recommendation only. It does not create an allocation. "
-        "NGOs still choose to accept donations under the normal rules."
+        t(
+            "Matching is a recommendation only. It does not create an allocation. "
+            "NGOs still choose to accept donations under the normal rules."
+        )
     )
 
     try:
@@ -624,7 +655,7 @@ def _render_donor_matching(user) -> None:
         and donation.quantity_remaining > 0
     ]
     if not open_donations:
-        st.info("You have no open donations to match.")
+        st.info(t("You have no open donations to match."))
         return
 
     labels = {
@@ -635,12 +666,12 @@ def _render_donor_matching(user) -> None:
         for donation in open_donations
     }
     selected_id = st.selectbox(
-        "Select your donation",
+        t("Select your donation"),
         options=list(labels),
         format_func=lambda value: labels[value],
         key="donor_match_donation",
     )
-    find_clicked = st.button("Find matching NGOs", key="donor_match_find")
+    find_clicked = st.button(t("Find matching NGOs"), key="donor_match_find")
     if not find_clicked:
         return
 
@@ -654,7 +685,7 @@ def _render_donor_matching(user) -> None:
         return
 
     if not matches:
-        st.info("No eligible NGOs match this donation right now.")
+        st.info(t("No eligible NGOs match this donation right now."))
         return
     st.caption(f"{len(matches)} eligible NGO(s) found, ranked by priority score.")
     for rank, match in enumerate(matches, start=1):
@@ -663,7 +694,7 @@ def _render_donor_matching(user) -> None:
 
 def _render_create_donation(user) -> None:
     profile = user.donor_profile
-    st.markdown("**New donation**")
+    st.markdown(f"**{t('New donation')}**")
     st.info(FOOD_SAFETY_NOTICE)
     st.caption(
         "Food handling and storage: keep hot food hot and cold food cold. "
@@ -671,26 +702,33 @@ def _render_create_donation(user) -> None:
         "Enter the real preparation time and a safe last consumption time."
     )
 
+    # Session defaults for pickup coordinates. The Map tab can update these
+    # session values through the location picker before this form renders.
+    if st.session_state.get("don_pickup_owner") != user.id:
+        st.session_state["don_pickup_owner"] = user.id
+        st.session_state["don_pickup_latitude"] = float(profile.latitude)
+        st.session_state["don_pickup_longitude"] = float(profile.longitude)
+
     now_local = datetime.now().replace(microsecond=0)
     with st.form("create_donation_form"):
         col1, col2 = st.columns(2)
         with col1:
-            food_name = st.text_input("Food name", key="don_food_name")
+            food_name = st.text_input(t("Food name"), key="don_food_name")
             category = st.selectbox(
-                "Food category",
+                t("Food category"),
                 options=list(CATEGORIES),
-                format_func=lambda value: CATEGORY_LABELS.get(value, value),
+                format_func=lambda value: t(CATEGORY_LABELS.get(value, value)),
                 key="don_category",
             )
             food_type = st.radio(
-                "Food type",
+                t("Food type"),
                 options=list(FOOD_TYPES),
-                format_func=lambda value: FOOD_TYPE_LABELS.get(value, value),
+                format_func=lambda value: t(FOOD_TYPE_LABELS.get(value, value)),
                 horizontal=True,
                 key="don_food_type",
             )
             quantity = st.number_input(
-                "Quantity",
+                t("Quantity"),
                 min_value=0.01,
                 max_value=9999999.99,
                 value=1.0,
@@ -699,13 +737,13 @@ def _render_create_donation(user) -> None:
                 key="don_quantity",
             )
             unit = st.selectbox(
-                "Unit",
+                t("Unit"),
                 options=list(UNITS),
-                format_func=lambda value: UNIT_LABELS.get(value, value),
+                format_func=lambda value: t(UNIT_LABELS.get(value, value)),
                 key="don_unit",
             )
             estimated_portions = st.number_input(
-                "Estimated meal portions (optional)",
+                t("Estimated meal portions (optional)"),
                 min_value=0.01,
                 max_value=9999999.99,
                 value=None,
@@ -719,75 +757,73 @@ def _render_create_donation(user) -> None:
             )
         with col2:
             preparation_time = st.datetime_input(
-                "Preparation date and time",
+                t("Preparation date and time"),
                 value=now_local - timedelta(minutes=30),
                 key="don_prep_time",
             )
             last_consumption_time = st.datetime_input(
-                "Last consumption date and time",
+                t("Last consumption date and time"),
                 value=now_local + timedelta(hours=6),
                 key="don_last_time",
             )
             image_file = st.file_uploader(
-                "Food image (optional)",
+                t("Food image (optional)"),
                 type=["jpg", "jpeg", "png", "webp"],
                 key="don_image",
                 help="The image is resized and compressed before it is saved.",
             )
             description = st.text_area(
-                "Description (optional)", key="don_description", height=80
+                t("Description (optional)"), key="don_description", height=80
             )
 
-        st.markdown("**Pickup details**")
+        st.markdown(f"**{t('Pickup details')}**")
         col1, col2 = st.columns(2)
         with col1:
             pickup_address = st.text_area(
-                "Pickup address", value=profile.address, key="don_pickup_address", height=80
+                t("Pickup address"), value=profile.address, key="don_pickup_address", height=80
             )
             contact_name = st.text_input(
-                "Contact name", value=user.full_name, key="don_contact_name"
+                t("Contact name"), value=user.full_name, key="don_contact_name"
             )
         with col2:
             pickup_latitude = st.number_input(
-                "Pickup latitude",
+                t("Pickup latitude"),
                 min_value=-90.0,
                 max_value=90.0,
-                value=float(profile.latitude),
                 step=0.0001,
                 format="%.6f",
                 key="don_pickup_latitude",
             )
             pickup_longitude = st.number_input(
-                "Pickup longitude",
+                t("Pickup longitude"),
                 min_value=-180.0,
                 max_value=180.0,
-                value=float(profile.longitude),
                 step=0.0001,
                 format="%.6f",
                 key="don_pickup_longitude",
             )
             contact_phone = st.text_input(
-                "Contact phone (optional)",
+                t("Contact phone (optional)"),
                 value=user.phone or "",
                 key="don_contact_phone",
             )
 
-        st.markdown("**Storage and handling**")
+        st.markdown(f"**{t('Storage and handling')}**")
         storage_instructions = st.text_area(
-            "Storage instructions",
+            t("Storage instructions"),
             key="don_storage_instructions",
             height=80,
             placeholder="Example: Keep refrigerated below 5 C in a covered container.",
         )
         handling_instructions = st.text_area(
-            "Handling instructions (optional)",
+            t("Handling instructions (optional)"),
             key="don_handling_instructions",
             height=80,
             placeholder="Example: Reheat before serving. Contains nuts.",
         )
 
         submitted = st.form_submit_button(
-            "Post donation", type="primary", use_container_width=True
+            t("Post donation"), type="primary", width="stretch"
         )
 
     if not submitted:
@@ -829,7 +865,7 @@ def _render_create_donation(user) -> None:
     except SQLAlchemyError as exc:
         _handle_db_error(exc)
     except Exception:
-        st.error("The donation could not be saved. Please try again.")
+        st.error(t("The donation could not be saved. Please try again."))
     else:
         st.success(
             f"Donation #{donation.id} ({donation.food_name}) posted with status "
@@ -1008,7 +1044,7 @@ def _render_edit_donation_form(donation: Donation, donor_id: int) -> None:
         )
 
         saved = st.form_submit_button(
-            "Save changes", type="primary", use_container_width=True
+            "Save changes", type="primary", width="stretch"
         )
 
     if not saved:
@@ -1085,26 +1121,26 @@ def _render_cancel_donation_form(donation: Donation, donor_id: int) -> None:
 
 
 def _render_my_donations(user) -> None:
-    st.markdown("**My donations**")
+    st.markdown(f"**{t('My donations')}**")
     st.info(FOOD_SAFETY_NOTICE)
 
     col1, col2 = st.columns(2)
     with col1:
         category_filter = st.selectbox(
-            "Filter by category",
+            t("Filter by category"),
             options=["All"] + list(CATEGORIES),
-            format_func=lambda value: "All categories"
+            format_func=lambda value: t("All categories")
             if value == "All"
-            else CATEGORY_LABELS.get(value, value),
+            else t(CATEGORY_LABELS.get(value, value)),
             key="don_filter_category",
         )
     with col2:
         status_filter = st.selectbox(
-            "Filter by status",
+            t("Filter by status"),
             options=["All"] + list(DONATION_STATUSES),
-            format_func=lambda value: "All statuses"
+            format_func=lambda value: t("All statuses")
             if value == "All"
-            else STATUS_LABELS.get(value, value),
+            else t(STATUS_LABELS.get(value, value)),
             key="don_filter_status",
         )
 
@@ -1122,12 +1158,12 @@ def _render_my_donations(user) -> None:
         return
 
     if not donations:
-        st.info("No donations match these filters yet.")
+        st.info(t("No donations match these filters yet."))
         return
 
     st.caption(f"{len(donations)} donation(s) found.")
     for donation in donations:
-        status_text = STATUS_LABELS.get(donation.status, donation.status)
+        status_text = t(STATUS_LABELS.get(donation.status, donation.status))
         header = f"#{donation.id} - {donation.food_name} - {status_text}"
         with st.expander(header, expanded=False):
             _render_donation_details(donation)
@@ -1149,12 +1185,12 @@ def _render_my_donations(user) -> None:
                 _render_cancel_donation_form(donation, user.id)
 
     st.divider()
-    st.markdown("**Status history**")
+    st.markdown(f"**{t('Status history')}**")
     labels = {
         donation.id: f"#{donation.id} - {donation.food_name}" for donation in donations
     }
     selected_id = st.selectbox(
-        "Select a donation to see its status history",
+        t("Select a donation to see its status history"),
         options=list(labels),
         format_func=lambda value: labels[value],
         key="don_history_select",
@@ -1177,24 +1213,26 @@ def _render_my_donations(user) -> None:
 def _render_ngo_dashboard(user) -> None:
     profile = user.ngo_profile
     st.subheader(profile.organization_name)
-    st.caption(f"Registration number: {profile.registration_number}")
+    st.caption(f"{t('Registration number')}: {profile.registration_number}")
 
     status = profile.verification_status
     if status == "pending":
         st.warning(
-            "Your NGO verification is pending. An administrator will review "
-            "the details you submitted. You cannot accept donations until verified."
+            t(
+                "Your NGO verification is pending. An administrator will review "
+                "the details you submitted. You cannot accept donations until verified."
+            )
         )
     elif status == "verified":
-        st.success("Your NGO is verified.")
+        st.success(t("Your NGO is verified."))
     else:
-        st.error("Your NGO verification was rejected.")
+        st.error(t("Your NGO verification was rejected."))
         if profile.verification_notes:
-            st.write(f"Administrator note: {profile.verification_notes}")
+            st.write(f"{t('Verification notes')}: {profile.verification_notes}")
 
     if status != "verified":
-        st.info("Only verified NGOs can browse and accept donations.")
-        profile_tab, notifications_tab = st.tabs(["Profile", "Notifications"])
+        st.info(t("Only verified NGOs can browse and accept donations."))
+        profile_tab, notifications_tab = st.tabs([t("Profile"), t("Notifications")])
         with profile_tab:
             _render_ngo_profile(user)
         with notifications_tab:
@@ -1202,8 +1240,8 @@ def _render_ngo_dashboard(user) -> None:
         return
 
     tabs = st.tabs([
-        "Dashboard", "Available donations", "My allocations", "Profile",
-        "Notifications",
+        t("Dashboard"), t("Available donations"), t("My allocations"),
+        t("Map"), t("Profile"), t("Notifications"),
     ])
     with tabs[0]:
         _render_ngo_dashboard_overview(user)
@@ -1212,8 +1250,10 @@ def _render_ngo_dashboard(user) -> None:
     with tabs[2]:
         _render_ngo_allocations(user)
     with tabs[3]:
-        _render_ngo_profile(user)
+        _render_ngo_map(user)
     with tabs[4]:
+        _render_ngo_profile(user)
+    with tabs[5]:
         _render_notifications(user)
 
 
@@ -1227,53 +1267,54 @@ def _render_ngo_dashboard_overview(user) -> None:
         st.error("Could not load dashboard statistics.")
         return
 
-    st.markdown("**NGO activity summary**")
+    st.markdown(f"**{t('NGO activity summary')}**")
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        st.metric("Accepted donations", stats["total_accepted"])
+        st.metric(t("Accepted donations"), stats["total_accepted"])
     with col2:
-        st.metric("Scheduled pickups", stats["scheduled_pickups"])
+        st.metric(t("Scheduled pickups"), stats["scheduled_pickups"])
     with col3:
-        st.metric("Completed collections", stats["completed_collections"])
+        st.metric(t("Completed collections"), stats["completed_collections"])
     with col4:
-        st.metric("Distributed", stats["distributed"])
+        st.metric(t("Distributed"), stats["distributed"])
 
     st.divider()
     col1, col2 = st.columns(2)
     with col1:
-        st.metric("Collected quantity", f"{stats['total_collected_quantity']:.2f}")
+        st.metric(t("Collected quantity"), f"{stats['total_collected_quantity']:.2f}")
     with col2:
-        st.metric("Distributed quantity", f"{stats['total_distributed_quantity']:.2f}")
+        st.metric(t("Distributed quantity"), f"{stats['total_distributed_quantity']:.2f}")
 
     st.divider()
-    st.markdown("**Capacity**")
-    st.write(f"Daily capacity: {stats['daily_capacity']:.0f} portions")
-    st.write(f"Open capacity: {stats['open_capacity']:.0f} portions")
-    st.write(f"Accepting donations: {'Yes' if stats['is_accepting'] else 'No'}")
+    st.markdown(f"**{t('Capacity')}**")
+    st.write(f"{t('Daily capacity')}: {stats['daily_capacity']:.0f} portions")
+    st.write(f"{t('Open capacity')}: {stats['open_capacity']:.0f} portions")
+    accepting_text = t("Yes") if stats["is_accepting"] else t("No")
+    st.write(f"{t('Accepting donations')}: {accepting_text}")
 
 
 def _render_ngo_available_donations(user) -> None:
-    st.markdown("**Available donations**")
+    st.markdown(f"**{t('Available donations')}**")
     st.info(FOOD_SAFETY_NOTICE)
 
     col1, col2, col3 = st.columns(3)
     with col1:
         category_filter = st.selectbox(
-            "Filter by category",
+            t("Filter by category"),
             options=["All"] + list(CATEGORIES),
-            format_func=lambda v: "All categories" if v == "All" else CATEGORY_LABELS.get(v, v),
+            format_func=lambda v: t("All categories") if v == "All" else t(CATEGORY_LABELS.get(v, v)),
             key="ngo_filter_category",
         )
     with col2:
         food_type_filter = st.selectbox(
-            "Filter by food type",
+            t("Filter by food type"),
             options=["All", "vegetarian", "non_vegetarian"],
-            format_func=lambda v: "All types" if v == "All" else FOOD_TYPE_LABELS.get(v, v),
+            format_func=lambda v: t("All types") if v == "All" else t(FOOD_TYPE_LABELS.get(v, v)),
             key="ngo_filter_food_type",
         )
     with col3:
         min_qty = st.number_input(
-            "Minimum quantity",
+            t("Minimum quantity"),
             min_value=0.0,
             value=0.0,
             step=1.0,
@@ -1281,18 +1322,18 @@ def _render_ngo_available_donations(user) -> None:
         )
 
     max_distance = st.slider(
-        "Maximum distance (km)", min_value=5, max_value=100, value=50, key="ngo_max_distance"
+        t("Maximum distance (km)"), min_value=5, max_value=100, value=50, key="ngo_max_distance"
     )
 
     st.divider()
-    st.markdown("**Recommended Donations**")
+    st.markdown(f"**{t('Recommended Donations')}**")
     st.caption(
         "Ranked by priority score: 40% distance, 40% urgency and 20% capacity. "
         "Travel time is a straight-line estimate only, not road navigation. "
         "Matching is a recommendation only; accepting still uses the normal "
         "allocation rules."
     )
-    if st.button("Refresh recommendations", key="ngo_refresh_recommendations"):
+    if st.button(t("Refresh recommendations"), key="ngo_refresh_recommendations"):
         st.rerun()
     try:
         recommendations = find_matching_donations(
@@ -1309,7 +1350,7 @@ def _render_ngo_available_donations(user) -> None:
         recommendations = []
 
     if not recommendations:
-        st.info("No matching donations are available for your NGO right now.")
+        st.info(t("No matching donations are available for your NGO right now."))
     else:
         st.caption(
             f"{len(recommendations)} recommended donation(s), highest priority first."
@@ -1318,7 +1359,7 @@ def _render_ngo_available_donations(user) -> None:
             _render_donation_match_card(match, user.id)
 
     st.divider()
-    st.markdown("**All available donations**")
+    st.markdown(f"**{t('All available donations')}**")
 
     try:
         donations = list_available_donations(
@@ -1336,30 +1377,30 @@ def _render_ngo_available_donations(user) -> None:
         return
 
     if not donations:
-        st.info("No available donations match your filters.")
+        st.info(t("No available donations match your filters."))
         return
 
     st.caption(f"{len(donations)} donation(s) found.")
     for donation in donations:
         header = f"#{donation.id} - {donation.food_name} - {donation.quantity_remaining} {donation.unit} remaining"
         with st.expander(header, expanded=False):
-            st.write(f"**Category:** {CATEGORY_LABELS.get(donation.category, donation.category)}")
-            st.write(f"**Food type:** {FOOD_TYPE_LABELS.get(donation.food_type, donation.food_type)}")
-            st.write(f"**Quantity remaining:** {donation.quantity_remaining} of {donation.quantity_total} {donation.unit}")
-            st.write(f"**Prepared:** {_format_time(donation.preparation_time)}")
-            st.write(f"**Last consumption:** {_format_time(donation.last_consumption_time)}")
-            st.write(f"**Pickup address:** {donation.pickup_address}")
-            st.write(f"**Coordinates:** {donation.pickup_latitude:.4f}, {donation.pickup_longitude:.4f}")
-            st.write(f"**Storage instructions:** {donation.storage_instructions}")
+            st.write(f"**{t('Category')}:** {t(CATEGORY_LABELS.get(donation.category, donation.category))}")
+            st.write(f"**{t('Food type')}:** {t(FOOD_TYPE_LABELS.get(donation.food_type, donation.food_type))}")
+            st.write(f"**{t('Quantity remaining')}:** {donation.quantity_remaining} of {donation.quantity_total} {donation.unit}")
+            st.write(f"**{t('Prepared')}:** {_format_time(donation.preparation_time)}")
+            st.write(f"**{t('Last consumption')}:** {_format_time(donation.last_consumption_time)}")
+            st.write(f"**{t('Pickup address')}:** {donation.pickup_address}")
+            st.write(f"**{t('Coordinates')}:** {donation.pickup_latitude:.4f}, {donation.pickup_longitude:.4f}")
+            st.write(f"**{t('Storage instructions')}:** {donation.storage_instructions}")
             if donation.handling_instructions and donation.handling_instructions != "No special handling instructions provided by the donor.":
-                st.write(f"**Handling instructions:** {donation.handling_instructions}")
+                st.write(f"**{t('Handling instructions')}:** {donation.handling_instructions}")
             if donation.image_data:
                 st.image(donation.image_data, caption="Donation image", width=240)
 
             # Accept form
             with st.form(f"accept_form_{donation.id}"):
                 qty = st.number_input(
-                    "Quantity to accept",
+                    t("Quantity to accept"),
                     min_value=0.01,
                     max_value=float(donation.quantity_remaining),
                     value=float(donation.quantity_remaining),
@@ -1368,7 +1409,7 @@ def _render_ngo_available_donations(user) -> None:
                     key=f"accept_qty_{donation.id}",
                 )
                 portions = st.number_input(
-                    "Estimated portions (optional)",
+                    t("Estimated portions (optional)"),
                     min_value=0.01,
                     max_value=9999999.99,
                     value=None,
@@ -1376,7 +1417,7 @@ def _render_ngo_available_donations(user) -> None:
                     format="%.2f",
                     key=f"accept_portions_{donation.id}",
                 )
-                submitted = st.form_submit_button("Accept donation", type="primary")
+                submitted = st.form_submit_button(t("Accept donation"), type="primary")
 
             if submitted:
                 try:
@@ -1396,12 +1437,12 @@ def _render_ngo_available_donations(user) -> None:
 
 
 def _render_ngo_allocations(user) -> None:
-    st.markdown("**My allocations**")
+    st.markdown(f"**{t('My allocations')}**")
 
     status_filter = st.selectbox(
-        "Filter by status",
+        t("Filter by status"),
         options=["All", "accepted", "pickup_scheduled", "collected", "distributed", "cancelled", "expired"],
-        format_func=lambda v: "All statuses" if v == "All" else v.replace("_", " ").title(),
+        format_func=lambda v: t("All statuses") if v == "All" else t(v.replace("_", " ").title()),
         key="ngo_alloc_status_filter",
     )
 
@@ -1414,39 +1455,39 @@ def _render_ngo_allocations(user) -> None:
         st.error(str(exc))
         return
     except Exception:
-        st.error("Could not load allocations.")
+        st.error(t("Could not load allocations."))
         return
 
     if not allocations:
-        st.info("No allocations found.")
+        st.info(t("No allocations found."))
         return
 
     for alloc in allocations:
-        status_text = alloc.status.replace("_", " ").title()
+        status_text = t(alloc.status.replace("_", " ").title())
         header = f"Allocation #{alloc.id} - Donation #{alloc.donation_id} - {status_text}"
         with st.expander(header, expanded=False):
-            st.write(f"**Quantity:** {alloc.quantity}")
-            st.write(f"**Portions:** {alloc.portions}")
-            st.write(f"**Status:** {status_text}")
-            st.write(f"**Accepted at:** {_format_time(alloc.accepted_at)}")
+            st.write(f"**{t('Quantity')}:** {alloc.quantity}")
+            st.write(f"**{t('Portions')}:** {alloc.portions}")
+            st.write(f"**{t('Status')}:** {status_text}")
+            st.write(f"**{t('Accepted at')}:** {_format_time(alloc.accepted_at)}")
             if alloc.pickup_scheduled_at:
-                st.write(f"**Pickup scheduled:** {_format_time(alloc.pickup_scheduled_at)}")
+                st.write(f"**{t('Pickup scheduled')}:** {_format_time(alloc.pickup_scheduled_at)}")
             if alloc.pickup_completed_at:
-                st.write(f"**Collected at:** {_format_time(alloc.pickup_completed_at)}")
+                st.write(f"**{t('Collected at')}:** {_format_time(alloc.pickup_completed_at)}")
             if alloc.distributed_at:
-                st.write(f"**Distributed at:** {_format_time(alloc.distributed_at)}")
+                st.write(f"**{t('Distributed at')}:** {_format_time(alloc.distributed_at)}")
             if alloc.cancellation_reason:
-                st.write(f"**Cancellation reason:** {alloc.cancellation_reason}")
+                st.write(f"**{t('Cancellation reason')}:** {alloc.cancellation_reason}")
 
             # Actions based on status
             if alloc.status == "accepted":
                 with st.form(f"schedule_form_{alloc.id}"):
                     scheduled = st.datetime_input(
-                        "Pickup date and time",
+                        t("Pickup date and time"),
                         value=datetime.now().replace(microsecond=0) + timedelta(hours=2),
                         key=f"schedule_time_{alloc.id}",
                     )
-                    submit = st.form_submit_button("Schedule pickup")
+                    submit = st.form_submit_button(t("Schedule pickup"))
                 if submit:
                     try:
                         schedule_pickup(alloc.id, user.id, scheduled)
@@ -1524,7 +1565,7 @@ def _render_ngo_allocations(user) -> None:
 
 def _render_ngo_profile(user) -> None:
     profile = user.ngo_profile
-    st.markdown("**NGO profile**")
+    st.markdown(f"**{t('NGO profile')}**")
     st.write(f"**Organization name:** {profile.organization_name}")
     st.write(f"**Registration number:** {profile.registration_number}")
     st.write(f"**Contact person:** {profile.contact_person or '-'}")
@@ -1542,23 +1583,43 @@ def _render_ngo_profile(user) -> None:
         st.write(f"**Verification notes:** {profile.verification_notes}")
 
     if profile.verification_status != "verified":
-        st.info("Profile editing is available after verification.")
+        st.info(t("Profile editing is available after verification."))
         return
 
-    with st.expander("Edit profile", expanded=False):
+    # Session defaults for the map-based location picker on the Map tab.
+    if st.session_state.get("ngo_profile_owner") != user.id:
+        st.session_state["ngo_profile_owner"] = user.id
+        st.session_state["ngo_profile_lat"] = float(profile.latitude)
+        st.session_state["ngo_profile_lon"] = float(profile.longitude)
+
+    with st.expander(t("Edit profile"), expanded=False):
         with st.form("ngo_profile_form"):
-            org_name = st.text_input("Organization name", value=profile.organization_name)
-            contact = st.text_input("Contact person", value=profile.contact_person or "")
-            address = st.text_area("Address", value=profile.address)
-            city = st.text_input("City", value=profile.city)
-            state = st.text_input("State", value=profile.state or "")
-            pincode = st.text_input("Pincode", value=profile.pincode or "")
-            lat = st.number_input("Latitude", value=float(profile.latitude), format="%.6f")
-            lon = st.number_input("Longitude", value=float(profile.longitude), format="%.6f")
-            area = st.number_input("Service area (km)", value=float(profile.service_area_km), min_value=1.0, max_value=200.0)
-            capacity = st.number_input("Daily capacity (portions)", value=float(profile.daily_capacity_portions), min_value=1.0)
-            accepting = st.checkbox("Accepting donations", value=profile.is_accepting)
-            submitted = st.form_submit_button("Save profile", type="primary")
+            org_name = st.text_input(t("Organization name"), value=profile.organization_name)
+            contact = st.text_input(t("Contact person"), value=profile.contact_person or "")
+            address = st.text_area(t("Address"), value=profile.address)
+            city = st.text_input(t("City"), value=profile.city)
+            state = st.text_input(t("State"), value=profile.state or "")
+            pincode = st.text_input(t("Pincode"), value=profile.pincode or "")
+            lat = st.number_input(
+                t("Latitude"),
+                min_value=-90.0,
+                max_value=90.0,
+                step=0.0001,
+                format="%.6f",
+                key="ngo_profile_lat",
+            )
+            lon = st.number_input(
+                t("Longitude"),
+                min_value=-180.0,
+                max_value=180.0,
+                step=0.0001,
+                format="%.6f",
+                key="ngo_profile_lon",
+            )
+            area = st.number_input(t("Service area (km)"), value=float(profile.service_area_km), min_value=1.0, max_value=200.0)
+            capacity = st.number_input(t("Daily capacity (portions)"), value=float(profile.daily_capacity_portions), min_value=1.0)
+            accepting = st.checkbox(t("Accepting donations"), value=profile.is_accepting)
+            submitted = st.form_submit_button(t("Save profile"), type="primary")
 
         if submitted:
             try:
@@ -1579,19 +1640,19 @@ def _render_ngo_profile(user) -> None:
             except (AdminError, AdminPermissionError, AdminValidationError) as exc:
                 st.error(str(exc))
             except Exception:
-                st.error("Could not update profile.")
+                st.error(t("Could not update profile."))
             else:
-                st.success("Profile updated.")
+                st.success(t("Profile updated."))
                 st.rerun()
 
 
 def _render_admin_dashboard(user) -> None:
-    st.subheader("Admin dashboard")
-    st.success("Administrator account is active.")
+    st.subheader(t("Admin dashboard"))
+    st.success(t("Administrator account is active."))
 
     tabs = st.tabs([
-        "Overview", "NGO verification", "Users", "Donations", "Allocations",
-        "Matching", "Notifications",
+        t("Overview"), t("NGO verification"), t("Users"), t("Donations"),
+        t("Allocations"), t("Matching"), t("Map"), t("Notifications"),
     ])
     with tabs[0]:
         _render_admin_overview(user)
@@ -1606,6 +1667,8 @@ def _render_admin_dashboard(user) -> None:
     with tabs[5]:
         _render_admin_matching(user)
     with tabs[6]:
+        _render_admin_map(user)
+    with tabs[7]:
         _render_notifications(user)
 
 
@@ -1693,7 +1756,7 @@ def _render_admin_overview(user) -> None:
             ],
         })
         fig = px.pie(donation_data, values="Count", names="Status", title="Donation Status Distribution")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
         ngo_data = pd.DataFrame({
             "Status": ["Pending", "Verified", "Rejected"],
@@ -1704,7 +1767,7 @@ def _render_admin_overview(user) -> None:
             ],
         })
         fig2 = px.bar(ngo_data, x="Status", y="Count", title="NGO Verification Status")
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
     except Exception:
         st.warning("Charts could not be rendered.")
 
@@ -2032,8 +2095,8 @@ NOTIFICATION_TYPE_LABELS = {
 
 def _render_notifications(user) -> None:
     """Show only the signed-in user's own notifications, newest first."""
-    st.markdown("**Notifications**")
-    st.caption("Only notifications addressed to your own account are shown.")
+    st.markdown(f"**{t('Notifications')}**")
+    st.caption(t("Only notifications addressed to your own account are shown."))
     try:
         unread_count = get_unread_notification_count(user.id)
         notifications = get_notification_history(user.id)
@@ -2049,13 +2112,13 @@ def _render_notifications(user) -> None:
 
     col1, col2, col3 = st.columns([1, 1, 2])
     with col1:
-        st.metric("Unread notifications", unread_count)
+        st.metric(t("Unread notifications"), unread_count)
     with col2:
-        if st.button("Refresh notifications", key=f"notif_refresh_{user.id}"):
+        if st.button(t("Refresh notifications"), key=f"notif_refresh_{user.id}"):
             st.rerun()
     with col3:
         if st.button(
-            "Mark all as read",
+            t("Mark all as read"),
             key=f"notif_mark_all_{user.id}",
             disabled=unread_count == 0,
         ):
@@ -2072,35 +2135,37 @@ def _render_notifications(user) -> None:
                 st.rerun()
 
     if not notifications:
-        st.info("You have no notifications yet.")
+        st.info(t("You have no notifications yet."))
         return
 
     st.caption(f"{len(notifications)} notification(s), newest first.")
     for notification in notifications:
-        status_text = "Read" if notification.is_read else "Unread"
-        type_text = NOTIFICATION_TYPE_LABELS.get(
-            notification.notification_type, notification.notification_type
+        status_text = t("Read") if notification.is_read else t("Unread")
+        type_text = t(
+            NOTIFICATION_TYPE_LABELS.get(
+                notification.notification_type, notification.notification_type
+            )
         )
         header = (
             f"[{status_text}] {notification.title} - {type_text} - "
             f"{_format_time(notification.created_at)}"
         )
         with st.expander(header, expanded=not notification.is_read):
-            st.write(f"**Status:** {status_text}")
-            st.write(f"**Type:** {type_text}")
-            st.write(f"**Received:** {_format_time(notification.created_at)}")
+            st.write(f"**{t('Status')}:** {status_text}")
+            st.write(f"**{t('Type')}:** {type_text}")
+            st.write(f"**{t('Received')}:** {_format_time(notification.created_at)}")
             if notification.donation_id is not None:
-                st.write(f"**Donation:** #{notification.donation_id}")
+                st.write(f"**{t('Donation')}:** #{notification.donation_id}")
             if notification.allocation_id is not None:
-                st.write(f"**Allocation:** #{notification.allocation_id}")
+                st.write(f"**{t('Allocation')}:** #{notification.allocation_id}")
             st.write(notification.message)
             if notification.is_read:
                 if notification.read_at:
                     st.caption(f"Read at {_format_time(notification.read_at)}")
                 else:
-                    st.caption("Marked as read.")
+                    st.caption(t("Marked as read."))
             else:
-                if st.button("Mark as read", key=f"notif_read_{notification.id}"):
+                if st.button(t("Mark as read"), key=f"notif_read_{notification.id}"):
                     try:
                         mark_notification_read(notification.id, user.id)
                     except NotificationError as exc:
@@ -2115,19 +2180,305 @@ def _render_notifications(user) -> None:
                         st.rerun()
 
 
+def _donation_map_point(donation) -> dict:
+    return {
+        "latitude": donation.pickup_latitude,
+        "longitude": donation.pickup_longitude,
+        "food_name": donation.food_name,
+        "status": getattr(donation, "status", ""),
+        "extra_rows": [
+            (t("Pickup address"), donation.pickup_address),
+            (t("Quantity remaining"), getattr(donation, "quantity_remaining", "")),
+        ],
+    }
+
+
+def _ngo_map_point(profile_or_dict) -> dict:
+    if isinstance(profile_or_dict, dict):
+        return profile_or_dict
+    profile = profile_or_dict
+    return {
+        "organization_name": profile.organization_name,
+        "city": profile.city,
+        "state": profile.state,
+        "latitude": profile.latitude,
+        "longitude": profile.longitude,
+        "service_area_km": float(profile.service_area_km),
+        "is_accepting": bool(profile.is_accepting),
+        "verification_status": profile.verification_status,
+    }
+
+
+def _map_tab_requested(state_key: str, button_key: str) -> bool:
+    if st.button(t("Show map"), key=button_key):
+        st.session_state[state_key] = True
+    if not st.session_state.get(state_key):
+        st.caption(
+            t("Load the interactive map to see pickup points and NGO locations.")
+        )
+        return False
+    return True
+
+
+def _render_donor_map(user) -> None:
+    profile = user.donor_profile
+    st.markdown(f"**{t('Interactive map')}**")
+    if not _map_tab_requested("donor_map_enabled", "donor_map_btn"):
+        return
+    try:
+        donations = list_donations(user.id)
+        ngos = list_verified_ngos_for_donor(user.id)
+    except MapPermissionError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+    except Exception:
+        st.error("Could not load map data.")
+        return
+
+    st.markdown(f"**{t('Map filters')}**")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        show_donations = st.checkbox(
+            t("Show donations"), value=True, key="donor_map_show_donations"
+        )
+    with col2:
+        show_ngos = st.checkbox(
+            t("Show NGOs"), value=True, key="donor_map_show_ngos"
+        )
+    with col3:
+        show_areas = st.checkbox(
+            t("Show service areas"), value=True, key="donor_map_show_areas"
+        )
+
+    donation_points = [
+        _donation_map_point(donation) for donation in donations
+    ] if show_donations else []
+    ngo_points = [_ngo_map_point(ngo) for ngo in ngos] if show_ngos else []
+
+    if not donation_points and not ngo_points:
+        st.info(t("Map is empty. Add donations or NGOs to see markers."))
+    else:
+        foodbridge_map = build_foodbridge_map(
+            donations=donation_points,
+            ngos=ngo_points,
+            center=(profile.latitude, profile.longitude),
+            show_service_areas=show_areas,
+        )
+        render_foodbridge_map(foodbridge_map, key="donor_map")
+
+    st.divider()
+    st.markdown(f"**{t('Location picker')}**")
+    st.caption(
+        t(
+            "Click on the map to pick coordinates. Use the location button on the map to center it on your current position (the browser asks for permission)."
+        )
+    )
+    stored = st.session_state.get("donor_map_picked")
+    base_lat = stored[0] if stored else st.session_state.get(
+        "don_pickup_latitude", profile.latitude
+    )
+    base_lon = stored[1] if stored else st.session_state.get(
+        "don_pickup_longitude", profile.longitude
+    )
+    clicked = render_location_picker(
+        key="donor_pick_map", current_lat=base_lat, current_lon=base_lon
+    )
+    if clicked is not None:
+        st.session_state["donor_map_picked"] = (
+            round(clicked[0], 6),
+            round(clicked[1], 6),
+        )
+    picked = st.session_state.get("donor_map_picked")
+    if not picked:
+        return
+    lat, lon = picked
+    st.write(f"**{t('Picked coordinates')}:** {lat:.6f}, {lon:.6f}")
+    if st.button(t("Use for new donation"), key="donor_apply_picked"):
+        st.session_state["don_pickup_owner"] = user.id
+        st.session_state["don_pickup_latitude"] = lat
+        st.session_state["don_pickup_longitude"] = lon
+        st.success(t("Coordinates applied to the Create donation form."))
+        st.rerun()
+
+
+def _render_ngo_map(user) -> None:
+    profile = user.ngo_profile
+    st.markdown(f"**{t('Interactive map')}**")
+    if not _map_tab_requested("ngo_map_enabled", "ngo_map_btn"):
+        return
+    try:
+        donations = list_available_donations(user.id)
+        pickups = list_ngo_allocation_pickups(user.id)
+    except MapPermissionError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+    except Exception:
+        st.error("Could not load map data.")
+        return
+
+    st.markdown(f"**{t('Map filters')}**")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        show_donations = st.checkbox(
+            t("Show donations"), value=True, key="ngo_map_show_donations"
+        )
+    with col2:
+        show_pickups = st.checkbox(
+            t("Pickup locations"), value=True, key="ngo_map_show_pickups"
+        )
+    with col3:
+        show_areas = st.checkbox(
+            t("Show service areas"), value=True, key="ngo_map_show_areas"
+        )
+    with col4:
+        within_area = st.checkbox(
+            "Only within my service area", value=True, key="ngo_map_within_area"
+        )
+
+    donation_points = []
+    if show_donations:
+        for donation in donations:
+            if within_area:
+                distance = haversine_km(
+                    profile.latitude,
+                    profile.longitude,
+                    donation.pickup_latitude,
+                    donation.pickup_longitude,
+                )
+                if distance > float(profile.service_area_km):
+                    continue
+            donation_points.append(_donation_map_point(donation))
+
+    pickup_points = []
+    if show_pickups:
+        for pickup in pickups:
+            pickup_points.append(
+                {
+                    "latitude": pickup["latitude"],
+                    "longitude": pickup["longitude"],
+                    "food_name": pickup["food_name"],
+                    "status": pickup["status"],
+                    "extra_rows": [
+                        (t("Pickup address"), pickup["pickup_address"]),
+                        (t("Allocation"), f"#{pickup['allocation_id']}"),
+                    ],
+                }
+            )
+
+    foodbridge_map = build_foodbridge_map(
+        donations=donation_points,
+        ngos=[_ngo_map_point(profile)],
+        allocation_points=pickup_points,
+        center=(profile.latitude, profile.longitude),
+        show_service_areas=show_areas,
+    )
+    render_foodbridge_map(foodbridge_map, key="ngo_map")
+
+    st.divider()
+    st.markdown(f"**{t('Location picker')}**")
+    st.caption(
+        t(
+            "Click on the map to pick coordinates. Use the location button on the map to center it on your current position (the browser asks for permission)."
+        )
+    )
+    stored = st.session_state.get("ngo_map_picked")
+    base_lat = stored[0] if stored else st.session_state.get(
+        "ngo_profile_lat", profile.latitude
+    )
+    base_lon = stored[1] if stored else st.session_state.get(
+        "ngo_profile_lon", profile.longitude
+    )
+    clicked = render_location_picker(
+        key="ngo_pick_map", current_lat=base_lat, current_lon=base_lon
+    )
+    if clicked is not None:
+        st.session_state["ngo_map_picked"] = (
+            round(clicked[0], 6),
+            round(clicked[1], 6),
+        )
+    picked = st.session_state.get("ngo_map_picked")
+    if not picked:
+        return
+    lat, lon = picked
+    st.write(f"**{t('Picked coordinates')}:** {lat:.6f}, {lon:.6f}")
+    if st.button(t("Use for NGO profile"), key="ngo_apply_picked"):
+        st.session_state["ngo_profile_owner"] = user.id
+        st.session_state["ngo_profile_lat"] = lat
+        st.session_state["ngo_profile_lon"] = lon
+        st.success(t("Coordinates applied to the NGO profile form."))
+        st.rerun()
+
+
+def _render_admin_map(user) -> None:
+    st.markdown(f"**{t('Interactive map')}**")
+    if not _map_tab_requested("admin_map_enabled", "admin_map_btn"):
+        return
+    try:
+        donations = list_all_donations(user.id)
+        verified = list_ngos_by_status(user.id, "verified")
+    except (AdminError, AdminPermissionError) as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+    except Exception:
+        st.error("Could not load map data.")
+        return
+
+    st.markdown(f"**{t('Map filters')}**")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        show_donations = st.checkbox(
+            t("Show donations"), value=True, key="admin_map_show_donations"
+        )
+    with col2:
+        show_ngos = st.checkbox(
+            t("Show NGOs"), value=True, key="admin_map_show_ngos"
+        )
+    with col3:
+        show_areas = st.checkbox(
+            t("Show service areas"), value=True, key="admin_map_show_areas"
+        )
+
+    donation_points = [
+        _donation_map_point(donation) for donation in donations
+    ] if show_donations else []
+    ngo_points = []
+    if show_ngos:
+        for _user, profile in verified:
+            ngo_points.append(_ngo_map_point(profile))
+
+    if not donation_points and not ngo_points:
+        st.info(t("Map is empty. Add donations or NGOs to see markers."))
+        return
+    foodbridge_map = build_foodbridge_map(
+        donations=donation_points,
+        ngos=ngo_points,
+        show_service_areas=show_areas,
+    )
+    render_foodbridge_map(foodbridge_map, key="admin_map")
+
+
 def _render_home(user) -> None:
     header_left, header_right = st.columns([4, 1])
     with header_left:
         st.title("🍱 FoodBridge")
-        st.write(f"Signed in as **{user.full_name}** ({user.email})")
+        st.write(f"{t('Signed in as')} **{user.full_name}** ({user.email})")
     with header_right:
         st.write("")
         st.write("")
-        if st.button("Log out", key="logout_button", use_container_width=True):
+        if st.button(t("Log out"), key="logout_button", width="stretch"):
             sign_out()
             st.rerun()
 
-    st.markdown(f"**Role:** {role_label(user.role)}")
+    st.markdown(f"**{t('Role')}:** {t(role_label(user.role))}")
     st.divider()
 
     if has_role(user, "ngo") and user.ngo_profile is not None:
@@ -2141,13 +2492,11 @@ def _render_home(user) -> None:
 
 
 def main() -> None:
+    render_language_selector()
     try:
         user = get_signed_in_user()
     except MissingSettingError:
-        st.error(
-            "The app is not configured yet. Add DATABASE_URL to the app "
-            "secrets or to the local .env file."
-        )
+        _show_config_error()
         return
     except SQLAlchemyError:
         st.error("The database is not reachable right now. Please try again in a moment.")

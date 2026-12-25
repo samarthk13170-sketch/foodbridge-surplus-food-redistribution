@@ -1,7 +1,7 @@
 # Web application
-streamlit>=1.40
+streamlit>=1.52  # 1.52+ needed for st.datetime_input and width="stretch"
 
-# Database (Neon PostgreSQL)
+# Database (PostgreSQL: Supabase PostgreSQL; Neon also works)
 SQLAlchemy>=2.0
 psycopg[binary]>=3.2
 

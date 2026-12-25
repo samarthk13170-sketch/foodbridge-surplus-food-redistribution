@@ -75,7 +75,7 @@ def get_required_setting(name: str) -> str:
 
 
 def normalize_database_url(url: str) -> str:
-    """Make a Neon/PostgreSQL URL ready for SQLAlchemy with psycopg 3."""
+    """Make a Supabase/Neon PostgreSQL URL ready for SQLAlchemy with psycopg 3."""
     url = url.strip()
 
     if url.startswith("postgres://"):
@@ -85,8 +85,15 @@ def normalize_database_url(url: str) -> str:
     elif url.startswith("postgresql+psycopg2://"):
         url = "postgresql+psycopg://" + url[len("postgresql+psycopg2://"):]
 
-    # Neon requires TLS. Add sslmode=require only if the URL does not have it.
-    if ".neon.tech" in url and "sslmode=" not in url:
+    # Hosted Postgres providers require TLS. Add sslmode=require only if the
+    # URL does not have it. Supabase hosts end in .supabase.co or
+    # .supabase.com (the pooler host is *.pooler.supabase.com).
+    hosted_tls_hosts = (
+        ".neon.tech",
+        ".supabase.co",
+        ".supabase.com",
+    )
+    if any(host in url for host in hosted_tls_hosts) and "sslmode=" not in url:
         separator = "&" if "?" in url else "?"
         url = f"{url}{separator}sslmode=require"
 

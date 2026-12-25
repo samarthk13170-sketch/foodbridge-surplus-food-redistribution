@@ -1,5 +1,5 @@
 -- =============================================================================
--- FoodBridge - PostgreSQL schema (Neon)
+-- FoodBridge - PostgreSQL schema (Supabase PostgreSQL / Neon PostgreSQL)
 -- =============================================================================
 -- Safe to run more than once. Tables use IF NOT EXISTS. Functions use
 -- CREATE OR REPLACE. Triggers are dropped and recreated.
