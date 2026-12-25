@@ -78,7 +78,15 @@ from services.matching_service import (
     list_donations_for_matching_admin,
     list_donations_for_matching_donor,
 )
+from services.notification_service import (
+    NotificationError,
+    get_notification_history,
+    get_unread_notification_count,
+    mark_all_notifications_read,
+    mark_notification_read,
+)
 from database.models import Donation
+from utils.config import MissingSettingError
 from utils.session import (
     get_signed_in_user,
     has_role,
@@ -384,8 +392,8 @@ def _render_donor_dashboard(user) -> None:
     st.subheader(profile.organization_name)
     st.success("Your donor account is active.")
 
-    create_tab, list_tab, match_tab = st.tabs([
-        "Create donation", "My donations", "Recommended NGOs"
+    create_tab, list_tab, match_tab, notifications_tab = st.tabs([
+        "Create donation", "My donations", "Recommended NGOs", "Notifications"
     ])
     with create_tab:
         _render_create_donation(user)
@@ -393,6 +401,8 @@ def _render_donor_dashboard(user) -> None:
         _render_my_donations(user)
     with match_tab:
         _render_donor_matching(user)
+    with notifications_tab:
+        _render_notifications(user)
 
 
 FOOD_SAFETY_NOTICE = (
@@ -1184,11 +1194,16 @@ def _render_ngo_dashboard(user) -> None:
 
     if status != "verified":
         st.info("Only verified NGOs can browse and accept donations.")
-        _render_ngo_profile(user)
+        profile_tab, notifications_tab = st.tabs(["Profile", "Notifications"])
+        with profile_tab:
+            _render_ngo_profile(user)
+        with notifications_tab:
+            _render_notifications(user)
         return
 
     tabs = st.tabs([
-        "Dashboard", "Available donations", "My allocations", "Profile"
+        "Dashboard", "Available donations", "My allocations", "Profile",
+        "Notifications",
     ])
     with tabs[0]:
         _render_ngo_dashboard_overview(user)
@@ -1198,6 +1213,8 @@ def _render_ngo_dashboard(user) -> None:
         _render_ngo_allocations(user)
     with tabs[3]:
         _render_ngo_profile(user)
+    with tabs[4]:
+        _render_notifications(user)
 
 
 def _render_ngo_dashboard_overview(user) -> None:
@@ -1574,7 +1591,7 @@ def _render_admin_dashboard(user) -> None:
 
     tabs = st.tabs([
         "Overview", "NGO verification", "Users", "Donations", "Allocations",
-        "Matching",
+        "Matching", "Notifications",
     ])
     with tabs[0]:
         _render_admin_overview(user)
@@ -1588,6 +1605,8 @@ def _render_admin_dashboard(user) -> None:
         _render_admin_allocations(user)
     with tabs[5]:
         _render_admin_matching(user)
+    with tabs[6]:
+        _render_notifications(user)
 
 
 def _render_admin_overview(user) -> None:
@@ -2000,6 +2019,102 @@ def _render_admin_matching(user) -> None:
         _render_ngo_match_card(match, rank)
 
 
+NOTIFICATION_TYPE_LABELS = {
+    "info": "Info",
+    "donation": "Donation",
+    "allocation": "Allocation",
+    "pickup": "Pickup",
+    "verification": "Verification",
+    "expiry": "Expiry",
+    "system": "System",
+}
+
+
+def _render_notifications(user) -> None:
+    """Show only the signed-in user's own notifications, newest first."""
+    st.markdown("**Notifications**")
+    st.caption("Only notifications addressed to your own account are shown.")
+    try:
+        unread_count = get_unread_notification_count(user.id)
+        notifications = get_notification_history(user.id)
+    except NotificationError as exc:
+        st.error(str(exc))
+        return
+    except SQLAlchemyError as exc:
+        _handle_db_error(exc)
+        return
+    except Exception:
+        st.error("Notifications could not be loaded. Please try again.")
+        return
+
+    col1, col2, col3 = st.columns([1, 1, 2])
+    with col1:
+        st.metric("Unread notifications", unread_count)
+    with col2:
+        if st.button("Refresh notifications", key=f"notif_refresh_{user.id}"):
+            st.rerun()
+    with col3:
+        if st.button(
+            "Mark all as read",
+            key=f"notif_mark_all_{user.id}",
+            disabled=unread_count == 0,
+        ):
+            try:
+                updated = mark_all_notifications_read(user.id)
+            except NotificationError as exc:
+                st.error(str(exc))
+            except SQLAlchemyError as exc:
+                _handle_db_error(exc)
+            except Exception:
+                st.error("Notifications could not be updated. Please try again.")
+            else:
+                st.success(f"{updated} notification(s) marked as read.")
+                st.rerun()
+
+    if not notifications:
+        st.info("You have no notifications yet.")
+        return
+
+    st.caption(f"{len(notifications)} notification(s), newest first.")
+    for notification in notifications:
+        status_text = "Read" if notification.is_read else "Unread"
+        type_text = NOTIFICATION_TYPE_LABELS.get(
+            notification.notification_type, notification.notification_type
+        )
+        header = (
+            f"[{status_text}] {notification.title} - {type_text} - "
+            f"{_format_time(notification.created_at)}"
+        )
+        with st.expander(header, expanded=not notification.is_read):
+            st.write(f"**Status:** {status_text}")
+            st.write(f"**Type:** {type_text}")
+            st.write(f"**Received:** {_format_time(notification.created_at)}")
+            if notification.donation_id is not None:
+                st.write(f"**Donation:** #{notification.donation_id}")
+            if notification.allocation_id is not None:
+                st.write(f"**Allocation:** #{notification.allocation_id}")
+            st.write(notification.message)
+            if notification.is_read:
+                if notification.read_at:
+                    st.caption(f"Read at {_format_time(notification.read_at)}")
+                else:
+                    st.caption("Marked as read.")
+            else:
+                if st.button("Mark as read", key=f"notif_read_{notification.id}"):
+                    try:
+                        mark_notification_read(notification.id, user.id)
+                    except NotificationError as exc:
+                        st.error(str(exc))
+                    except SQLAlchemyError as exc:
+                        _handle_db_error(exc)
+                    except Exception:
+                        st.error(
+                            "The notification could not be updated. Please try again."
+                        )
+                    else:
+                        st.rerun()
+
+
 def _render_home(user) -> None:
     header_left, header_right = st.columns([4, 1])
     with header_left:
@@ -2028,6 +2143,12 @@ def _render_home(user) -> None:
 def main() -> None:
     try:
         user = get_signed_in_user()
+    except MissingSettingError:
+        st.error(
+            "The app is not configured yet. Add DATABASE_URL to the app "
+            "secrets or to the local .env file."
+        )
+        return
     except SQLAlchemyError:
         st.error("The database is not reachable right now. Please try again in a moment.")
         return

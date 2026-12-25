@@ -122,6 +122,7 @@ def test_ngo_recommendations_show_scores_reasons_and_keep_four_tabs(test_account
         "Available donations",
         "My allocations",
         "Profile",
+        "Notifications",
     ]
 
     body = _rendered_text(at)

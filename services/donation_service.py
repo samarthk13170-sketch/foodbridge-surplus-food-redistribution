@@ -26,8 +26,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database.db import get_session
-from database.models import Allocation, Donation, StatusHistory, User
+from database.models import Allocation, Donation, NgoProfile, StatusHistory, User
 from services.auth_service import normalize_phone
+from services.notification_service import send_notification_safely
 
 CATEGORIES = (
     "cooked_meals",
@@ -466,6 +467,7 @@ def expire_overdue_donations(donor_id: int | None = None) -> int:
     """
     now = _now()
     expired_count = 0
+    pending_notifications: list[tuple[int, int]] = []
     with get_session() as session:
         statement = (
             select(Donation)
@@ -517,7 +519,22 @@ def expire_overdue_donations(donor_id: int | None = None) -> int:
                 None,
                 "System: donation passed its last consumption time.",
             )
+
+            # Queue the donor notification. It is sent after this transaction
+            # commits so it cannot affect the expiry update or wait on locks.
+            pending_notifications.append((donation.donor_id, donation.id))
+
             expired_count += 1
+
+    for donor_id, donation_id in pending_notifications:
+        send_notification_safely(
+            event="donation.expired",
+            user_id=donor_id,
+            title="Donation expired",
+            message="Your donation has passed its last consumption time and has expired.",
+            notification_type="expiry",
+            donation_id=donation_id,
+        )
     return expired_count
 
 
@@ -600,7 +617,65 @@ def create_donation(
         _add_history(
             session, donation, None, "available", donor.id, "Donation created by donor."
         )
-        return donation
+        # Find the NGOs that may accept this donation. Notifications are sent
+        # after this transaction commits (best-effort).
+        pending_recipients = _eligible_ngos_for_new_donation(session, donation)
+        announcement = {
+            "event": "donation.created",
+            "title": "New donation available",
+            "message": f"A new donation is available near you: {values.food_name}.",
+            "notification_type": "donation",
+            "donation_id": donation.id,
+        }
+        result = donation
+
+    for ngo_id in pending_recipients:
+        send_notification_safely(user_id=ngo_id, **announcement)
+    return result
+
+
+def _eligible_ngos_for_new_donation(session: Session, donation: Donation) -> list[int]:
+    """Return IDs of NGOs that should hear about a new donation.
+
+    Only active, verified NGOs that are accepting donations and whose service
+    area includes the pickup point are returned.
+    """
+    from algorithms.distance import DistanceValidationError, haversine_km
+
+    if donation.pickup_latitude is None or donation.pickup_longitude is None:
+        return []
+    rows = session.execute(
+        select(
+            User.id,
+            NgoProfile.latitude,
+            NgoProfile.longitude,
+            NgoProfile.service_area_km,
+        )
+        .join(NgoProfile, NgoProfile.user_id == User.id)
+        .where(
+            User.role == "ngo",
+            User.is_active.is_(True),
+            NgoProfile.verification_status == "verified",
+            NgoProfile.is_accepting.is_(True),
+        )
+        .order_by(User.id.asc())
+    ).all()
+    recipients: list[int] = []
+    for row in rows:
+        if row.latitude is None or row.longitude is None or row.service_area_km is None:
+            continue
+        try:
+            distance = haversine_km(
+                row.latitude,
+                row.longitude,
+                donation.pickup_latitude,
+                donation.pickup_longitude,
+            )
+        except DistanceValidationError:
+            continue
+        if distance <= float(row.service_area_km):
+            recipients.append(row.id)
+    return recipients
 
 
 def list_donations(
@@ -830,6 +905,7 @@ def cancel_donation(donation_id: int, donor_id: int, reason: str) -> Donation:
     reason_clean = _clean_text(reason, "Cancellation reason", required=True, min_len=3, max_len=500)
     assert reason_clean is not None
 
+    pending_notifications: list[tuple[int, int, int]] = []
     with get_session() as session:
         donor = _lock_donor(session, donor_id)
         donation = _get_owned_donation(session, donation_id, donor_id)
@@ -839,6 +915,8 @@ def cancel_donation(donation_id: int, donor_id: int, reason: str) -> Donation:
 
         previous_status = donation.status
         now = _now()
+        cancelled_allocation_ids = []
+        cancelled_ngo_ids = []
         for allocation in session.scalars(
             select(Allocation)
             .where(
@@ -850,6 +928,8 @@ def cancel_donation(donation_id: int, donor_id: int, reason: str) -> Donation:
             allocation.status = "cancelled"
             allocation.cancelled_at = now
             allocation.cancellation_reason = f"Donor cancelled the donation: {reason_clean}"
+            cancelled_allocation_ids.append(allocation.id)
+            cancelled_ngo_ids.append(allocation.ngo_id)
             session.add(
                 StatusHistory(
                     entity_type="allocation",
@@ -872,4 +952,23 @@ def cancel_donation(donation_id: int, donor_id: int, reason: str) -> Donation:
             donor.id,
             f"Donation cancelled by donor: {reason_clean}",
         )
-        return donation
+
+        # Queue notifications for NGOs whose allocations were cancelled.
+        # They are sent after this transaction commits.
+        pending_notifications = [
+            (donation.id, ngo_id, alloc_id)
+            for ngo_id, alloc_id in zip(cancelled_ngo_ids, cancelled_allocation_ids)
+        ]
+        result = donation
+
+    for donation_id, ngo_id, alloc_id in pending_notifications:
+        send_notification_safely(
+            event="donation.cancelled",
+            user_id=ngo_id,
+            title="Allocation cancelled",
+            message=f"A donor has cancelled their donation: {reason_clean}",
+            notification_type="allocation",
+            donation_id=donation_id,
+            allocation_id=alloc_id,
+        )
+    return result

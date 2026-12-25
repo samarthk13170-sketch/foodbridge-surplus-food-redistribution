@@ -1,6 +1,6 @@
 # FoodBridge - Development Progress
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 This file is the resume checkpoint. On return, read this file and
 `PROJECT_CONTEXT.md` first, then continue from "Next task".
@@ -9,13 +9,18 @@ This file is the resume checkpoint. On return, read this file and
 
 ## Current stage
 
-Stage 5 - Intelligent Donation Matching and Priority Scoring.
+Stage 7 - Production readiness, deployment preparation and final integration
+(after Stage 6 - Complete notifications and communication).
 
-Status: Stage 5 complete. Post-review improvements applied and verified:
-donor_id removed from admin selector, active donor authorization added,
-service area capped at 200 km, donor matching query optimized to exclude
-image_data. 82 targeted regression tests passed. Local commit pending only
-at user request.
+Status: Stage 6 complete on disk (notification service, automatic hooks,
+donor/NGO/admin notification UI, targeted tests). Stage 7 complete on disk
+(project audit, security review, reliability fix, README/deployment docs,
+dependency and compile checks, targeted regression tests). No commit, no
+push, no deployment. Waiting for user review and one combined commit/push.
+
+Stage 5 - Intelligent Donation Matching and Priority Scoring: complete
+(earlier). Commits 78c8d40 and 104461a were Stage 5. No commit or push has
+been done for Stage 6 or Stage 7.
 
 ---
 
@@ -567,13 +572,216 @@ Test results carried over:
 - Pure tests (distance, matching algorithm): 36 passed.
 - Targeted auth/donation/allocation/admin service tests: passing.
 
+## Stage 6 - Complete notifications and communication (2026-12-25)
+
+Scope: finish notification error handling and backend tests, add donor/NGO/admin
+notification UI, verify automatic hooks. No schema change, no new tables, no
+change to `.env` or `.venv`, `services/freebuff_ai.py` untouched. No commit or
+push.
+
+### Files created
+- `services/notification_service.py` - `create_notification`,
+  `get_user_notifications`, `get_unread_notification_count`,
+  `get_notification_history`, `mark_notification_read`,
+  `mark_all_notifications_read`, `send_notification_safely`;
+  `NotificationError`, `NotificationValidationError`,
+  `NotificationPermissionError`; `VALID_NOTIFICATION_TYPES`; module logger.
+- `tests/test_notification_service.py` - 26 tests.
+- `tests/test_notification_hooks.py` - 13 tests.
+- `tests/test_notification_ui.py` - 4 tests.
+
+### Files modified (Stage 6)
+- `app.py` - shared `_render_notifications(user)` section used by all roles:
+  unread count metric, "Refresh notifications" (`st.rerun()`), "Mark all as
+  read", newest-first expander list, `[Read]`/`[Unread]` indicators, "Mark as
+  read" per unread notification, donation/allocation references, friendly
+  error messages. Donor tab "Notifications" (4th); reviewed NGO tabs
+  "Dashboard", "Available donations", "My allocations", "Profile",
+  "Notifications"; pending/rejected NGO tabs "Profile", "Notifications";
+  admin tab "Notifications" (7th). Admin sees only notifications addressed
+  to their own account.
+- `services/donation_service.py` - new-donation alerts after commit to
+  eligible NGOs (`_eligible_ngos_for_new_donation()`: active, verified,
+  `is_accepting` NGOs whose service area contains the pickup point); expiry
+  and donor-cancellation hooks moved after commit.
+- `services/allocation_service.py` - accept, pickup, collect, distribute and
+  NGO-cancel hooks moved after commit; pickup notification includes
+  `allocation_id`.
+- `services/admin_service.py` - approve, reject and toggle-active hooks moved
+  after commit.
+- `tests/conftest.py` - teardown also deletes notifications addressed to test
+  users and notifications about test donations.
+- `tests/test_matching_ui.py` - NGO tab expectation now includes
+  "Notifications".
+- `DEVELOPMENT_PROGRESS.md`, `PROJECT_CONTEXT.md`.
+
+### Behavior
+- Notification sends happen after the primary transaction commits, through
+  `send_notification_safely()` (best-effort; catches `Exception`, logs a
+  WARNING with event, user_id, donation_id, allocation_id, type and only the
+  exception class name; returns None). Primary operations never fail because
+  of a notification failure.
+- Logs contain no notification text, cancellation reasons or exception
+  messages (verified by test).
+- Duplicate check on (user_id, notification_type, title, donation_id,
+  allocation_id), matching each reference exactly (NULL or equal value).
+  Concurrent duplicate race remains possible (no schema unique constraint).
+- `create_notification` validates the recipient exists
+  (`NotificationValidationError` for unknown user).
+- Read/mark functions filter by `user_id`. `mark_notification_read` returns
+  False for missing or other-user notifications. `mark_all_notifications_read`
+  returns `rowcount or 0`.
+- New donation alerts go only to eligible NGOs (not to the donor, other
+  donors, admins, unverified, inactive, non-accepting or out-of-area NGOs).
+- NGO registration notification already existed in `auth_service.register_ngo`
+  ("Verification request submitted", type `verification`); verified and
+  unchanged. Donation cancellation, expiry, acceptance, pickup, collection,
+  distribution, allocation cancellation, NGO approval/rejection and user
+  activation/deactivation all notify the correct recipient.
+
+### Test results (live Neon, 2026-12-25)
+- Compile checks: OK (all project and test files).
+- `tests/test_notification_service.py`: 26 passed in 292.15s.
+- `tests/test_notification_hooks.py` (13 tests): all passed in small batches
+  or isolated runs:
+  - cancel-donation, expiry, allocation lifecycle, cancel-allocation:
+    4 passed in 199.80s.
+  - new-donation eligibility, unauthorized operations: 2 passed in 149.98s.
+  - failure isolation/logging, toggle user active: 2 passed in 93.54s.
+  - failed business operations, same-type different donations: 2 passed in
+    125.32s.
+  - NGO registration notification: passed in a 2-test batch (1 passed, 1
+    failed due to a test isolation bug that was then fixed).
+  - admin verification notifications: passed in a 5-test batch.
+  - send-notification-safely duplicate skip: passed.
+- `tests/test_notification_ui.py` (4 tests): donor, pending NGO and admin tests
+  passed in a file run (262.98s); the NGO test failed there on an incorrect
+  expected unread count (registration notification not counted; parallel
+  test alerts also possible). Test fixed, then passed isolated.
+- Long combined run of the 37 service + hook tests: 11 failed, 26 passed,
+  2 errors in 1120.41s. Every failure/error traceback was a Neon connection
+  drop (`psycopg.OperationalError: consuming input failed: server closed the
+  connection unexpectedly`), including drops swallowed by
+  `send_notification_safely` that made a hook assertion see 0 rows. No
+  production code bug was found by that run.
+- Test-side bugs fixed during Stage 6:
+  1. New-donation test counted alerts from parallel test donations; now
+     scoped to the test's own donation.
+  2. Unauthorized-operations test treated the NGO setup approval notification
+     as an unexpected event.
+  3. Failure-isolation test expected `cancel_donation()` to change
+     `quantity_remaining`; Stage 3 behaviour keeps it unchanged (now asserts
+     5.00 after accepting 5 of 10).
+  4. NGO UI test expected 2 unread; registration adds a third. It now pauses
+     test NGOs (no new-donation alerts) and compares the metric with the DB
+     unread count (>= 3).
+
+## Stage 7 - Production readiness, deployment preparation and final integration (2026-12-25)
+
+Scope: audit, deployment readiness, security review, reliability fix,
+documentation and targeted tests. No schema change, no paid service, no
+commit, no push, no deployment, no credentials requested.
+
+### Audit results
+- Dependencies: all imported third-party modules are in `requirements.txt`.
+  `pip check`: "No broken requirements found." Listed but not yet used:
+  numpy, folium, streamlit-folium, geopy, scikit-learn (planned for maps and
+  optional ML).
+- Compile/import checks: all project files compile; 14 core modules import OK.
+- Configuration: `utils/config.py` reads Streamlit secrets, then environment
+  variables (`.env`), supports `DATABASE_URL` or `[database] url`, converts
+  postgres URLs to `postgresql+psycopg://`, adds `sslmode=require` for
+  `neon.tech`. No hardcoded credentials.
+- Database connection: pooled Neon host, `pool_pre_ping=True`,
+  `pool_recycle=300`, `pool_size=5`, `max_overflow=5`, `connect_timeout=10`,
+  `prepare_threshold=None` for PgBouncer. No database password appears in
+  logs or error messages (`init_db.py` masks it).
+- Initialization: `database/init_db.py` is safe to run again and verifies all
+  8 tables; `database/seed.py` is idempotent and never prints the password.
+  The app does not create tables at startup; README explains running both
+  scripts once against Neon before first use / deployment.
+- Git hygiene: `.env`, `.venv` and `.streamlit/secrets.toml` are ignored.
+  `services/freebuff_ai.py` is untracked and untouched. Example templates have
+  placeholders only.
+- Deployment compatibility: single Streamlit entry point `app.py`, relative
+  paths from `PROJECT_ROOT`, secrets via Streamlit, no local-only paths, no
+  paid API. Python 3.12 target (local venv is 3.14.6; code uses no 3.14-only
+  syntax).
+- Security review: bcrypt hashing (cost 12, 72-byte limit, dummy check for
+  unknown emails); session stores only user id; inactive accounts signed out;
+  role/ownership checks in services (donor ownership, NGO ownership, active
+  admin, verified NGO); notifications filtered by user id; admin notification
+  UI shows own records only; SQLAlchemy bound parameters everywhere (only raw
+  `text()` is a static SELECT in `database/db.py`); no `unsafe_allow_html`,
+  `eval`, `exec`, `pickle` or subprocess use; image uploads validated and
+  re-encoded with Pillow.
+- Unused/duplicate code noted, not changed: `donation_rejections` unused;
+  `list_available_donations` loads full rows including images (existing browse
+  path; matching avoids it); `_handle_db_error` has an unused argument;
+  `pages/` and `assets/` are empty folders.
+
+### Changes applied in Stage 7
+- `app.py`: `main()` shows a clear message when configuration is missing
+  (`MissingSettingError`) instead of an unhandled error page.
+- `README.md`: full rewrite - overview, problem statement, features,
+  technology stack, architecture, installation, configuration requirements,
+  Streamlit Community Cloud deployment steps (GitHub, secrets, Neon,
+  initialization, deploying, verifying), tests, screenshots placeholder (no
+  invented screenshots or URLs), future improvements.
+- `.streamlit/secrets.toml.example`: removed `channel_binding=require` from
+  the sample URL (Neon rejected it in Stage 1; keep `sslmode=require`).
+- `PROJECT_CONTEXT.md`, `DEVELOPMENT_PROGRESS.md` updated.
+
+### Targeted regression and final tests (live Neon, 2026-12-25)
+- `tests/test_donation_service.py` (create, cancel partially allocated,
+  cancel blocked by pickup, expiry sweep, donor ownership): 5 passed in
+  118.27s.
+- `tests/test_allocation_service.py` (accept, pickup transitions, collection
+  and distribution, cancel allocation): 4 passed in 227.66s.
+- `tests/test_admin_service.py` (approve/reject flow, toggle active, NGO
+  profile validation, admin permissions): 4 passed in 141.48s.
+- `tests/test_app.py` (auth screens, login/logout, pending NGO, admin
+  landing): 5 passed in 69.82s.
+- `tests/test_ngo_admin_ui.py` + `tests/test_donor_ui.py`: 7 passed in
+  189.39s.
+- `tests/test_matching_ui.py`: 6 tests, see result line below.
+- `tests/test_distance.py` + `tests/test_matching_algorithm.py`: 36 passed
+  in 0.09s.
+- `tests/test_matching_ui.py` (6 tests): 5 passed in a file run
+  (386.71s); `test_ngo_accepts_recommendation_through_accept_donation`
+  failed once when a Neon drop made the accept fail inside the UI, then
+  passed isolated in 85.88s. All 6 tests have passed.
+- All 4 `tests/test_matching_ui.py` tab labels now include "Notifications"
+  (test updated); all existing UI regressions pass.
+- Not run in Stage 6/7: the full project test suite (targeted tests only, as
+  requested) and tests not related to changed code (`test_auth_service.py`,
+  `test_seed.py`, `test_matching_service.py`, remaining donation/admin
+  tests).
+- Neon connection drops (`psycopg.OperationalError: consuming input failed:
+  server closed the connection unexpectedly`) occurred often on long or
+  parallel runs. They are infrastructure failures, not code failures. Run
+  small batches and rerun a failed test alone before treating it as a bug.
+
+### Remaining limitations
+- No schema unique constraint for notification deduplication (concurrent
+  duplicate race)
+- Notifications are best-effort: a failed insert is logged and not retried.
+- `donation_rejections` table still unused.
+- No live deployment, URL or screenshots yet; deployment is manual by the
+  user after review.
+- Full test suite was not rerun (live Neon performance and drop rate).
+
 ## Next task (exact)
 
-1. Wait for user approval before commit or push.
-2. If approved, commit Stage 5 changes (excluding .env, .venv,
-   services/freebuff_ai.py).
-3. After commit, proceed to Stage 6 or further review as requested.
-4. Do not change matching weights or schema without approval.
+1. Wait for the user's review. Nothing is committed or pushed.
+2. The user performs one combined commit and push manually from the VS Code
+   terminal, excluding `.env`, `.venv` and `services/freebuff_ai.py`.
+3. After push: deploy on Streamlit Community Cloud (entry point `app.py`,
+   Python 3.12), add `DATABASE_URL`, `ADMIN_EMAIL`, `ADMIN_FULL_NAME` and
+   `ADMIN_PASSWORD` to Streamlit secrets, run `database/init_db.py` and
+   `database/seed.py` once against Neon, then verify the deployed app
+   (steps in README.md).
+4. Do not invent deployment URLs, screenshots or performance numbers.
 
 ---
 

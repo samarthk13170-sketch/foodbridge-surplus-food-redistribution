@@ -43,6 +43,7 @@ from services.donation_service import (
 )
 from services.donation_service import _compute_status as _donation_compute_status
 from services.donation_service import _now as _now_utc
+from services.notification_service import send_notification_safely
 
 NGO_ACTIVE_ALLOCATION_STATUSES = ("accepted", "pickup_scheduled", "collected", "distributed")
 NGO_OPEN_ALLOCATION_STATUSES = ("accepted", "pickup_scheduled")
@@ -271,7 +272,23 @@ def accept_donation(
                 note=f"NGO accepted {quantity} {donation.unit}.",
             )
 
-        return allocation
+        # Queue the donor notification. It is sent after this transaction
+        # commits so it cannot affect the allocation or wait on row locks.
+        notification = {
+            "event": "allocation.accepted",
+            "user_id": donation.donor_id,
+            "title": "Donation allocated",
+            "message": f"An NGO has accepted {quantity} {donation.unit} of your donation.",
+            "notification_type": "allocation",
+            "donation_id": donation.id,
+            "allocation_id": allocation.id,
+        }
+
+        session.flush()
+        result = allocation
+
+    send_notification_safely(**notification)
+    return result
 
 
 def _now() -> datetime:
@@ -353,7 +370,22 @@ def schedule_pickup(allocation_id, ngo_id, scheduled_at):
             changed_by=ngo.id,
             note=f"Pickup scheduled for {_format_time(scheduled_utc)}.",
         )
-        return allocation
+
+        # Queue the donor notification. It is sent after this transaction
+        # commits so it cannot affect the update or wait on row locks.
+        notification = {
+            "event": "allocation.pickup_scheduled",
+            "user_id": donation.donor_id,
+            "title": "Pickup scheduled",
+            "message": f"Pickup has been scheduled for your donation at {_format_time(scheduled_utc)}.",
+            "notification_type": "pickup",
+            "donation_id": donation.id,
+            "allocation_id": allocation.id,
+        }
+        result = allocation
+
+    send_notification_safely(**notification)
+    return result
 
 
 def mark_collected(allocation_id, ngo_id, actual_collected_quantity=None):
@@ -365,6 +397,10 @@ def mark_collected(allocation_id, ngo_id, actual_collected_quantity=None):
             raise AllocationStateError(
                 f"This allocation is {allocation.status} and cannot be marked collected."
             )
+
+        donor_id = session.scalar(
+            select(Donation.donor_id).where(Donation.id == allocation.donation_id)
+        )
 
         original_quantity = Decimal(allocation.quantity)
         collected_qty = None
@@ -425,7 +461,23 @@ def mark_collected(allocation_id, ngo_id, actual_collected_quantity=None):
             changed_by=ngo.id,
             note="Food collected by NGO.",
         )
-        return allocation
+
+        notification = None
+        if donor_id is not None:
+            notification = {
+                "event": "allocation.collected",
+                "user_id": donor_id,
+                "title": "Food collected",
+                "message": "Your donation food has been collected by an NGO.",
+                "notification_type": "allocation",
+                "donation_id": allocation.donation_id,
+                "allocation_id": allocation.id,
+            }
+        result = allocation
+
+    if notification is not None:
+        send_notification_safely(**notification)
+    return result
 
 
 def mark_distributed(allocation_id, ngo_id):
@@ -476,7 +528,23 @@ def mark_distributed(allocation_id, ngo_id):
             changed_by=ngo.id,
             note="Food distributed.",
         )
-        return allocation
+
+        notification = None
+        if donation is not None:
+            notification = {
+                "event": "allocation.distributed",
+                "user_id": donation.donor_id,
+                "title": "Food distributed",
+                "message": "Your donation food has been distributed to recipients.",
+                "notification_type": "allocation",
+                "donation_id": donation.id,
+                "allocation_id": allocation.id,
+            }
+        result = allocation
+
+    if notification is not None:
+        send_notification_safely(**notification)
+    return result
 
 
 def cancel_allocation(allocation_id, ngo_id, reason):
@@ -535,7 +603,25 @@ def cancel_allocation(allocation_id, ngo_id, reason):
             changed_by=ngo.id,
             note=f"Allocation cancelled by NGO: {reason_clean}",
         )
-        return allocation
+
+        # Queue the donor notification. It is sent after this transaction
+        # commits so it cannot affect the cancellation or wait on row locks.
+        notification = None
+        if donation is not None:
+            notification = {
+                "event": "allocation.cancelled",
+                "user_id": donation.donor_id,
+                "title": "Allocation cancelled",
+                "message": f"An NGO has cancelled their allocation: {reason_clean}",
+                "notification_type": "allocation",
+                "donation_id": donation.id,
+                "allocation_id": allocation.id,
+            }
+        result = allocation
+
+    if notification is not None:
+        send_notification_safely(**notification)
+    return result
 
 
 def _format_time(value):

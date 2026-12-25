@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from database.db import get_session
 from database.models import Allocation, Donation, NgoProfile, StatusHistory, User
+from services.notification_service import send_notification_safely
 
 
 class AdminError(Exception):
@@ -193,7 +194,19 @@ def approve_ngo(admin_id, ngo_user_id):
         session.flush()
 
         _add_admin_history(session, profile, user, admin, previous, "verified", "NGO approved by administrator.")
-        return profile
+
+        ngo_user_id = user.id
+
+    # Notify the NGO after the transaction commits so a notification problem
+    # cannot roll back the approval.
+    send_notification_safely(
+        event="admin.ngo_approved",
+        user_id=ngo_user_id,
+        title="NGO verification approved",
+        message="Your NGO has been verified. You can now accept donations.",
+        notification_type="verification",
+    )
+    return profile
 
 
 def reject_ngo(admin_id, ngo_user_id, reason):
@@ -221,7 +234,19 @@ def reject_ngo(admin_id, ngo_user_id, reason):
         session.flush()
 
         _add_admin_history(session, profile, user, admin, previous, "rejected", f"NGO rejected: {reason_clean}")
-        return profile
+
+        ngo_user_id = user.id
+
+    # Notify the NGO after the transaction commits so a notification problem
+    # cannot roll back the rejection.
+    send_notification_safely(
+        event="admin.ngo_rejected",
+        user_id=ngo_user_id,
+        title="NGO verification rejected",
+        message=f"Your NGO verification was rejected: {reason_clean}",
+        notification_type="verification",
+    )
+    return profile
 
 
 def _add_admin_history(session, profile, user, admin, previous, new_status, note):
@@ -279,7 +304,22 @@ def toggle_user_active(admin_id, user_id):
                 note=f"Account {'activated' if user.is_active else 'deactivated'} by administrator.",
             )
         )
-        return user
+
+        # Queue the user notification. It is sent after this transaction
+        # commits so it cannot affect the account status change.
+        title = f"Account {'activated' if user.is_active else 'deactivated'}"
+        message = f"Your account has been {'activated' if user.is_active else 'deactivated'} by an administrator."
+        target_user_id = user.id
+        result = user
+
+    send_notification_safely(
+        event="admin.user_status_changed",
+        user_id=target_user_id,
+        title=title,
+        message=message,
+        notification_type="system",
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------

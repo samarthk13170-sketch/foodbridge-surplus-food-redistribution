@@ -31,7 +31,7 @@ def test_accounts():
     from sqlalchemy import delete, func, or_, select
 
     from database.db import get_session
-    from database.models import Allocation, Donation, User
+    from database.models import Allocation, Donation, Notification, User
 
     with get_session() as session:
         user_ids = list(
@@ -46,6 +46,17 @@ def test_accounts():
                 session.scalars(
                     select(Donation.id).where(Donation.donor_id.in_(user_ids))
                 )
+            )
+            # Remove notifications addressed to test users and notifications
+            # about test donations (for example new-donation alerts sent to
+            # other NGOs), so test data leaves no traces.
+            notification_conditions = [Notification.user_id.in_(user_ids)]
+            if donation_ids:
+                notification_conditions.append(
+                    Notification.donation_id.in_(donation_ids)
+                )
+            session.execute(
+                delete(Notification).where(or_(*notification_conditions))
             )
             # Allocations block donation and user deletion (ON DELETE
             # RESTRICT). Remove test allocations first. status_history,
