@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from database.db import get_session
 from database.models import Allocation, Donation, NgoProfile, User
+from utils.i18n import t
 
 
 class MapPermissionError(Exception):
@@ -19,7 +20,7 @@ class MapPermissionError(Exception):
 def _require_active_user(session, user_id):
     user = session.get(User, user_id)
     if user is None or not user.is_active:
-        raise MapPermissionError("This account is not active.")
+        raise MapPermissionError(t("This account is not active."))
     return user
 
 
@@ -32,7 +33,7 @@ def list_verified_ngos_for_donor(donor_id):
     with get_session() as session:
         user = _require_active_user(session, donor_id)
         if user.role != "donor":
-            raise MapPermissionError("Only active donors can view NGO map data.")
+            raise MapPermissionError(t("Only active donors can view NGO map data."))
 
         rows = session.execute(
             select(NgoProfile, User)
@@ -66,7 +67,7 @@ def list_ngo_allocation_pickups(ngo_id):
     with get_session() as session:
         user = _require_active_user(session, ngo_id)
         if user.role != "ngo":
-            raise MapPermissionError("Only active NGOs can view allocation pickups.")
+            raise MapPermissionError(t("Only active NGOs can view allocation pickups."))
 
         rows = session.execute(
             select(Allocation, Donation)

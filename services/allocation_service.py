@@ -43,9 +43,34 @@ from services.donation_service import (
 )
 from services.donation_service import _compute_status as _donation_compute_status
 from services.donation_service import _now as _now_utc
+from services.donation_service import UNIT_LABELS
 from services.notification_service import send_notification_safely
+from utils.i18n import get_language, t, tf
+from utils.time_utils import format_ist, to_utc
 
 NGO_ACTIVE_ALLOCATION_STATUSES = ("accepted", "pickup_scheduled", "collected", "distributed")
+ALLOCATION_STATUS_LABELS = {
+    "accepted": "Accepted",
+    "pickup_scheduled": "Pickup scheduled",
+    "collected": "Collected",
+    "distributed": "Distributed",
+    "cancelled": "Cancelled",
+    "expired": "Expired",
+}
+
+
+def _translated_status(status: str) -> str:
+    if get_language() == "en":
+        return status
+    return t(ALLOCATION_STATUS_LABELS.get(status, status)).lower()
+
+
+def _translated_unit(unit: str) -> str:
+    if get_language() == "en":
+        return unit
+    return t(UNIT_LABELS.get(unit, unit))
+
+
 NGO_OPEN_ALLOCATION_STATUSES = ("accepted", "pickup_scheduled")
 
 MAX_PICKUP_FUTURE_DAYS = 30
@@ -92,9 +117,9 @@ def list_available_donations(
         from services.donation_service import CATEGORIES, FOOD_TYPES
 
         if category is not None and category not in CATEGORIES:
-            raise AllocationValidationError("Select a valid food category filter.")
+            raise AllocationValidationError(t("Select a valid food category filter."))
         if food_type is not None and food_type not in FOOD_TYPES:
-            raise AllocationValidationError("Select a valid food type filter.")
+            raise AllocationValidationError(t("Select a valid food type filter."))
 
         statement = select(Donation).where(
             Donation.status.in_(("available", "partially_allocated")),
@@ -133,7 +158,7 @@ def get_donation_for_ngo(donation_id, ngo_id):
             select(Donation).where(Donation.id == donation_id)
         )
         if donation is None:
-            raise DonationNotFoundError("Donation not found.")
+            raise DonationNotFoundError(t("Donation not found."))
         return donation
 
 
@@ -165,14 +190,16 @@ def accept_donation(
         ngo = _lock_ngo(session, ngo_id)
         profile = ngo.ngo_profile
         if not profile.is_accepting:
-            raise AllocationPermissionError("Your NGO is not currently accepting donations.")
+            raise AllocationPermissionError(
+                t("Your NGO is not currently accepting donations.")
+            )
         donation = _lock_donation(session, donation_id)
 
         # Check remaining capacity.
         remaining_capacity = _ngo_open_capacity(session, ngo_id)
         if remaining_capacity <= 0:
             raise AllocationPermissionError(
-                "Your NGO has no remaining daily capacity."
+                t("Your NGO has no remaining daily capacity.")
             )
 
         # Check if this NGO already has an active allocation on this donation.
@@ -185,7 +212,7 @@ def accept_donation(
         )
         if existing is not None:
             raise AllocationStateError(
-                "Your NGO already has an active claim on this donation."
+                t("Your NGO already has an active claim on this donation.")
             )
 
         # Check quantity_remaining.
@@ -193,7 +220,11 @@ def accept_donation(
         available = Decimal(donation.quantity_total) - allocated
         if quantity > available:
             raise AllocationValidationError(
-                f"Only {available} {donation.unit} remaining for this donation."
+                tf(
+                    "Only {available} {unit} remaining for this donation.",
+                    available=available,
+                    unit=_translated_unit(donation.unit),
+                )
             )
 
         # Default portions to quantity if not provided.
@@ -203,7 +234,11 @@ def accept_donation(
         # Check NGO capacity.
         if portions > remaining_capacity:
             raise AllocationPermissionError(
-                f"This exceeds your remaining daily capacity of {remaining_capacity} portions."
+                tf(
+                    "This exceeds your remaining daily capacity of {remaining} {unit}.",
+                    remaining=remaining_capacity,
+                    unit=_translated_unit("portions"),
+                )
             )
 
         # Check travel feasibility (distance).
@@ -213,7 +248,11 @@ def accept_donation(
         )
         if dist > profile.service_area_km:
             raise AllocationPermissionError(
-                f"This donation is {dist:.1f} km away, beyond your service area of {profile.service_area_km} km."
+                tf(
+                    "This donation is {distance:.1f} km away, beyond your service area of {area} km.",
+                    distance=dist,
+                    area=profile.service_area_km,
+                )
             )
 
         # Create the allocation.
@@ -231,13 +270,13 @@ def accept_donation(
             message = str(getattr(exc, "orig", exc)).lower()
             if "unique" in message or "ux_allocations_active" in message:
                 raise AllocationStateError(
-                    "Your NGO already has an active claim on this donation."
+                    t("Your NGO already has an active claim on this donation.")
                 ) from None
             if "allocation exceeds" in message or "check_violation" in message:
                 raise AllocationValidationError(
-                    "This donation no longer has enough remaining quantity."
+                    t("This donation no longer has enough remaining quantity.")
                 ) from None
-            raise AllocationError("The allocation could not be created.") from None
+            raise AllocationError(t("The allocation could not be created.")) from None
 
         # Update donation remaining quantity and status.
         new_remaining = Decimal(donation.quantity_remaining) - quantity
@@ -305,7 +344,9 @@ def list_ngo_allocations(ngo_id, *, status=None):
         statement = select(Allocation).where(Allocation.ngo_id == ngo_id)
         if status is not None:
             if status not in ("accepted", "pickup_scheduled", "collected", "distributed", "cancelled", "expired"):
-                raise AllocationValidationError("Select a valid allocation status filter.")
+                raise AllocationValidationError(
+                    t("Select a valid allocation status filter.")
+                )
             statement = statement.where(Allocation.status == status)
         statement = statement.order_by(Allocation.created_at.desc(), Allocation.id.desc())
         return list(session.scalars(statement).all())
@@ -321,39 +362,43 @@ def get_allocation(allocation_id, ngo_id):
             )
         )
         if allocation is None:
-            raise AllocationNotFoundError("Allocation not found.")
+            raise AllocationNotFoundError(t("Allocation not found."))
         return allocation
 
 
 def schedule_pickup(allocation_id, ngo_id, scheduled_at):
     """Schedule a pickup for an accepted allocation."""
     if scheduled_at is None:
-        raise AllocationValidationError("Pickup date and time is required.")
+        raise AllocationValidationError(t("Pickup date and time is required."))
     if not isinstance(scheduled_at, datetime):
-        raise AllocationValidationError("Pickup date and time must be a valid date and time.")
-    if scheduled_at.tzinfo is None:
-        scheduled_at = scheduled_at.astimezone()
-    scheduled_utc = scheduled_at.astimezone(timezone.utc)
+        raise AllocationValidationError(
+            t("Pickup date and time must be a valid date and time.")
+        )
+    # Naive values are user-entered IST wall-clock time. Convert to UTC.
+    scheduled_utc = to_utc(scheduled_at)
     now = _now()
     if scheduled_utc <= now:
-        raise AllocationValidationError("Pickup time must be in the future.")
+        raise AllocationValidationError(t("Pickup time must be in the future."))
 
     with get_session() as session:
         ngo = _lock_ngo(session, ngo_id)
         allocation = _get_owned_allocation(session, allocation_id, ngo_id)
         if allocation.status != "accepted":
             raise AllocationStateError(
-                f"This allocation is {allocation.status} and cannot be scheduled."
+                tf(
+                    "This allocation is {status} and cannot be scheduled.",
+                    status=_translated_status(allocation.status),
+                )
             )
 
         donation = session.scalar(
             select(Donation).where(Donation.id == allocation.donation_id).with_for_update()
         )
         if donation is None:
-            raise DonationNotFoundError("Donation not found.")
+            raise DonationNotFoundError(t("Donation not found."))
         if scheduled_utc > donation.last_consumption_time:
             raise AllocationValidationError(
-                "Pickup must be scheduled before the donation's last consumption time."
+                t("Pickup must be scheduled before the donation's last consumption time.")
             )
 
         previous = allocation.status
@@ -395,7 +440,10 @@ def mark_collected(allocation_id, ngo_id, actual_collected_quantity=None):
         allocation = _get_owned_allocation(session, allocation_id, ngo_id)
         if allocation.status != "pickup_scheduled":
             raise AllocationStateError(
-                f"This allocation is {allocation.status} and cannot be marked collected."
+                tf(
+                    "This allocation is {status} and cannot be marked collected.",
+                    status=_translated_status(allocation.status),
+                )
             )
 
         donor_id = session.scalar(
@@ -408,12 +456,19 @@ def mark_collected(allocation_id, ngo_id, actual_collected_quantity=None):
             try:
                 collected_qty = Decimal(str(actual_collected_quantity)).quantize(Decimal("0.01"))
             except (InvalidOperation, ValueError):
-                raise AllocationValidationError("Collected quantity must be a number.") from None
+                raise AllocationValidationError(
+                    t("Collected quantity must be a number.")
+                ) from None
             if collected_qty <= 0:
-                raise AllocationValidationError("Collected quantity must be greater than zero.")
+                raise AllocationValidationError(
+                    t("Collected quantity must be greater than zero.")
+                )
             if collected_qty > original_quantity:
                 raise AllocationValidationError(
-                    f"Collected quantity cannot exceed the accepted quantity of {original_quantity}."
+                    tf(
+                        "Collected quantity cannot exceed the accepted quantity of {quantity}.",
+                        quantity=original_quantity,
+                    )
                 )
             allocation.quantity = collected_qty
 
@@ -487,7 +542,10 @@ def mark_distributed(allocation_id, ngo_id):
         allocation = _get_owned_allocation(session, allocation_id, ngo_id)
         if allocation.status != "collected":
             raise AllocationStateError(
-                f"This allocation is {allocation.status} and cannot be marked distributed."
+                tf(
+                    "This allocation is {status} and cannot be marked distributed.",
+                    status=_translated_status(allocation.status),
+                )
             )
 
         previous = allocation.status
@@ -557,7 +615,10 @@ def cancel_allocation(allocation_id, ngo_id, reason):
         allocation = _get_owned_allocation(session, allocation_id, ngo_id)
         if allocation.status not in ("accepted", "pickup_scheduled"):
             raise AllocationStateError(
-                f"This allocation is {allocation.status} and cannot be cancelled."
+                tf(
+                    "This allocation is {status} and cannot be cancelled.",
+                    status=_translated_status(allocation.status),
+                )
             )
 
         previous = allocation.status
@@ -625,35 +686,57 @@ def cancel_allocation(allocation_id, ngo_id, reason):
 
 
 def _format_time(value):
-    if value is None:
-        return "-"
-    return value.astimezone().strftime("%d %b %Y, %I:%M %p")
+    return format_ist(value)
 
 
 def _clean_text(value, field, *, required=False, min_len=0, max_len=None):
     cleaned = "" if value is None else str(value).strip()
     if not cleaned:
         if required:
-            raise AllocationValidationError(f"{field} is required.")
+            raise AllocationValidationError(
+                tf("{field} is required.", field=t(field))
+            )
         return None
     if len(cleaned) < min_len:
-        raise AllocationValidationError(f"{field} must be at least {min_len} characters long.")
+        raise AllocationValidationError(
+            tf(
+                "{field} must be at least {min_len} characters long.",
+                field=t(field),
+                min_len=min_len,
+            )
+        )
     if max_len is not None and len(cleaned) > max_len:
-        raise AllocationValidationError(f"{field} must be {max_len} characters or fewer.")
+        raise AllocationValidationError(
+            tf(
+                "{field} must be {max_len} characters or fewer.",
+                field=t(field),
+                max_len=max_len,
+            )
+        )
     return cleaned
 
 
 def _parse_quantity(value, field):
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise AllocationValidationError(f"{field} is required.")
+        raise AllocationValidationError(tf("{field} is required.", field=t(field)))
     try:
         number = Decimal(str(value)).quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError):
-        raise AllocationValidationError(f"{field} must be a number.") from None
+        raise AllocationValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not number.is_finite() or number <= 0:
-        raise AllocationValidationError(f"{field} must be greater than zero.")
+        raise AllocationValidationError(
+            tf("{field} must be greater than zero.", field=t(field))
+        )
     if number > Decimal("9999999.99"):
-        raise AllocationValidationError(f"{field} must be 9999999.99 or less.")
+        raise AllocationValidationError(
+            tf(
+                "{field} must be {maximum} or less.",
+                field=t(field),
+                maximum=Decimal("9999999.99"),
+            )
+        )
     return number
 
 
@@ -662,11 +745,13 @@ def _lock_ngo(session, ngo_id):
         select(User).where(User.id == ngo_id).with_for_update()
     )
     if user is None or user.role != "ngo" or not user.is_active:
-        raise AllocationPermissionError("Only an active NGO account can manage allocations.")
+        raise AllocationPermissionError(
+            t("Only an active NGO account can manage allocations.")
+        )
     profile = user.ngo_profile
     if profile is None or profile.verification_status != "verified":
         raise AllocationPermissionError(
-            "Your NGO must be verified before you can accept donations."
+            t("Your NGO must be verified before you can accept donations.")
         )
     return user
 
@@ -676,11 +761,15 @@ def _lock_donation(session, donation_id):
         select(Donation).where(Donation.id == donation_id).with_for_update()
     )
     if donation is None:
-        raise DonationNotFoundError("Donation not found.")
+        raise DonationNotFoundError(t("Donation not found."))
     if donation.status not in ("available", "partially_allocated", "fully_allocated"):
-        raise DonationStateError("This donation is no longer available for allocation.")
+        raise DonationStateError(
+            t("This donation is no longer available for allocation.")
+        )
     if donation.last_consumption_time <= _now():
-        raise DonationStateError("This donation has passed its last consumption time.")
+        raise DonationStateError(
+            t("This donation has passed its last consumption time.")
+        )
     return donation
 
 
@@ -691,7 +780,7 @@ def _get_owned_allocation(session, allocation_id, ngo_id):
         .with_for_update()
     )
     if allocation is None:
-        raise AllocationNotFoundError("Allocation not found.")
+        raise AllocationNotFoundError(t("Allocation not found."))
     return allocation
 
 

@@ -17,6 +17,7 @@ from sqlalchemy import select
 from database.db import get_session
 from database.models import Allocation, Donation, StatusHistory
 from services.auth_service import register_donor, register_ngo
+from utils.time_utils import IST, to_utc
 from services.donation_service import (
     DonationNotFoundError,
     DonationPermissionError,
@@ -88,6 +89,31 @@ def test_create_donation_saves_fields_and_history(donor):
     assert history[0].previous_status is None
     assert history[0].new_status == "available"
     assert history[0].changed_by == donor.id
+
+
+def test_create_and_edit_treat_naive_times_as_ist(donor):
+    now_ist = datetime.now(IST).replace(tzinfo=None, microsecond=0)
+    prep = now_ist - timedelta(hours=1)
+    last = now_ist + timedelta(hours=5)
+
+    donation = _create(
+        donor,
+        preparation_time=prep,
+        last_consumption_time=last,
+    )
+    assert donation.preparation_time == to_utc(prep)
+    assert donation.last_consumption_time == to_utc(last)
+    assert donation.last_consumption_time - donation.preparation_time == timedelta(
+        hours=6
+    )
+
+    updated = update_donation(
+        donation.id,
+        donor.id,
+        **donation_kwargs(preparation_time=prep, last_consumption_time=last),
+    )
+    assert updated.preparation_time == to_utc(prep)
+    assert updated.last_consumption_time == to_utc(last)
 
 
 def test_create_donation_uses_donor_profile_coordinates_when_missing(donor):

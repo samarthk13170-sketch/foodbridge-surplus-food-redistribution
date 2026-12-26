@@ -29,6 +29,8 @@ from database.db import get_session
 from database.models import Allocation, Donation, NgoProfile, StatusHistory, User
 from services.auth_service import normalize_phone
 from services.notification_service import send_notification_safely
+from utils.i18n import t, tf
+from utils.time_utils import to_utc
 
 CATEGORIES = (
     "cooked_meals",
@@ -130,14 +132,19 @@ def _now() -> datetime:
 
 
 def _to_utc(value, field: str) -> datetime:
-    """Return a timezone-aware UTC datetime. Naive values use local time."""
+    """Return a timezone-aware UTC datetime.
+
+    Naive values are user-entered wall-clock time in India Standard Time
+    (Asia/Kolkata). Aware values are converted without changing their
+    meaning. The result is always timezone-aware UTC for storage.
+    """
     if value is None:
-        raise DonationValidationError(f"{field} is required.")
+        raise DonationValidationError(tf("{field} is required.", field=t(field)))
     if not isinstance(value, datetime):
-        raise DonationValidationError(f"{field} must be a valid date and time.")
-    if value.tzinfo is None:
-        value = value.astimezone()
-    return value.astimezone(timezone.utc)
+        raise DonationValidationError(
+            tf("{field} must be a valid date and time.", field=t(field))
+        )
+    return to_utc(value)
 
 
 def _clean_text(
@@ -151,38 +158,75 @@ def _clean_text(
     cleaned = "" if value is None else str(value).strip()
     if not cleaned:
         if required:
-            raise DonationValidationError(f"{field} is required.")
+            raise DonationValidationError(
+                tf("{field} is required.", field=t(field))
+            )
         return None
     if len(cleaned) < min_len:
-        raise DonationValidationError(f"{field} must be at least {min_len} characters long.")
+        raise DonationValidationError(
+            tf(
+                "{field} must be at least {min_len} characters long.",
+                field=t(field),
+                min_len=min_len,
+            )
+        )
     if max_len is not None and len(cleaned) > max_len:
-        raise DonationValidationError(f"{field} must be {max_len} characters or fewer.")
+        raise DonationValidationError(
+            tf(
+                "{field} must be {max_len} characters or fewer.",
+                field=t(field),
+                max_len=max_len,
+            )
+        )
     return cleaned
 
 
 def _parse_quantity(value, field: str) -> Decimal:
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise DonationValidationError(f"{field} is required.")
+        raise DonationValidationError(tf("{field} is required.", field=t(field)))
     try:
         number = Decimal(str(value)).quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError):
-        raise DonationValidationError(f"{field} must be a number.") from None
+        raise DonationValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not number.is_finite() or number < MIN_QUANTITY:
-        raise DonationValidationError(f"{field} must be at least {MIN_QUANTITY}.")
+        raise DonationValidationError(
+            tf(
+                "{field} must be at least {minimum}.",
+                field=t(field),
+                minimum=MIN_QUANTITY,
+            )
+        )
     if number > MAX_QUANTITY:
-        raise DonationValidationError(f"{field} must be {MAX_QUANTITY} or less.")
+        raise DonationValidationError(
+            tf(
+                "{field} must be {maximum} or less.",
+                field=t(field),
+                maximum=MAX_QUANTITY,
+            )
+        )
     return number
 
 
 def _parse_coordinate(value, field: str, low: float, high: float) -> float:
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise DonationValidationError(f"{field} is required.")
+        raise DonationValidationError(tf("{field} is required.", field=t(field)))
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise DonationValidationError(f"{field} must be a number.") from None
+        raise DonationValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not math.isfinite(number) or not (low <= number <= high):
-        raise DonationValidationError(f"{field} must be between {low:g} and {high:g}.")
+        raise DonationValidationError(
+            tf(
+                "{field} must be between {low:g} and {high:g}.",
+                field=t(field),
+                low=low,
+                high=high,
+            )
+        )
     return number
 
 
@@ -232,13 +276,13 @@ def _validate_values(
 
     category_clean = (category or "").strip().lower()
     if category_clean not in CATEGORIES:
-        raise DonationValidationError("Select a valid food category.")
+        raise DonationValidationError(t("Select a valid food category."))
     food_type_clean = (food_type or "").strip().lower()
     if food_type_clean not in FOOD_TYPES:
-        raise DonationValidationError("Select vegetarian or non-vegetarian.")
+        raise DonationValidationError(t("Select vegetarian or non-vegetarian."))
     unit_clean = (unit or "").strip().lower()
     if unit_clean not in UNITS:
-        raise DonationValidationError("Select a valid unit.")
+        raise DonationValidationError(t("Select a valid unit."))
 
     quantity_total = _parse_quantity(quantity, "Quantity")
     if unit_clean == "portions":
@@ -255,15 +299,17 @@ def _validate_values(
     last = _to_utc(last_consumption_time, "Last consumption time")
     if prep > now + timedelta(minutes=MAX_FUTURE_PREPARATION_MINUTES):
         raise DonationValidationError(
-            "Preparation time cannot be in the future. Enter when the food was prepared."
+            t(
+                "Preparation time cannot be in the future. Enter when the food was prepared."
+            )
         )
     if last <= prep:
         raise DonationValidationError(
-            "Last consumption time must be after the preparation time."
+            t("Last consumption time must be after the preparation time.")
         )
     if last <= now:
         raise DonationValidationError(
-            "Last consumption time must still be in the future for an open donation."
+            t("Last consumption time must still be in the future for an open donation.")
         )
 
     pickup_address_clean = _clean_text(pickup_address, "Pickup address", required=True)
@@ -273,17 +319,19 @@ def _validate_values(
     lat_value = pickup_latitude
     if lat_value is None or (isinstance(lat_value, str) and not lat_value.strip()):
         if profile is None:
-            raise DonationValidationError("Pickup latitude is required.")
+            raise DonationValidationError(t("Pickup latitude is required."))
         lat_value = profile.latitude
     lon_value = pickup_longitude
     if lon_value is None or (isinstance(lon_value, str) and not lon_value.strip()):
         if profile is None:
-            raise DonationValidationError("Pickup longitude is required.")
+            raise DonationValidationError(t("Pickup longitude is required."))
         lon_value = profile.longitude
     lat = _parse_coordinate(lat_value, "Pickup latitude", -90.0, 90.0)
     lon = _parse_coordinate(lon_value, "Pickup longitude", -180.0, 180.0)
     if lat == 0 and lon == 0:
-        raise DonationValidationError("Enter the real pickup latitude and longitude, not 0, 0.")
+        raise DonationValidationError(
+            t("Enter the real pickup latitude and longitude, not 0, 0.")
+        )
 
     storage_clean = _clean_text(
         storage_instructions, "Storage instructions", required=True, max_len=2000
@@ -299,7 +347,7 @@ def _validate_values(
         contact_phone_clean = normalize_phone(contact_phone)
     except Exception:
         raise DonationValidationError(
-            "Enter a valid phone number (7 to 15 digits, optional +)."
+            t("Enter a valid phone number (7 to 15 digits, optional +).")
         ) from None
     if contact_name_clean is None:
         contact_name_clean = donor.full_name
@@ -338,24 +386,24 @@ def prepare_image(
     if file_bytes is None:
         return None
     if not isinstance(file_bytes, (bytes, bytearray)) or len(file_bytes) == 0:
-        raise DonationValidationError("The uploaded image file is empty.")
+        raise DonationValidationError(t("The uploaded image file is empty."))
     if len(file_bytes) > IMAGE_MAX_UPLOAD_BYTES:
-        raise DonationValidationError("Image is too large. Upload a file up to 10 MB.")
+        raise DonationValidationError(t("Image is too large. Upload a file up to 10 MB."))
     mime = (mime_type or "").strip().lower()
     if mime not in IMAGE_MIME_TYPES:
-        raise DonationValidationError("Image must be JPEG, PNG or WebP.")
+        raise DonationValidationError(t("Image must be JPEG, PNG or WebP."))
 
     try:
         from PIL import Image, ImageOps, UnidentifiedImageError
     except ImportError:  # pragma: no cover - Pillow is a project requirement
-        raise DonationValidationError("Image upload is not available right now.") from None
+        raise DonationValidationError(t("Image upload is not available right now.")) from None
 
     try:
         with Image.open(io.BytesIO(bytes(file_bytes))) as image:
             image = ImageOps.exif_transpose(image)
             image.load()
             if image.width < 1 or image.height < 1:
-                raise DonationValidationError("The uploaded image is not valid.")
+                raise DonationValidationError(t("The uploaded image is not valid."))
             image = image.convert("RGB")
             image.thumbnail((IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION))
             for quality in (85, 75, 65, 55, 45, 35, 25):
@@ -365,13 +413,13 @@ def prepare_image(
                 if len(data) <= IMAGE_MAX_BYTES:
                     return data, "image/jpeg", _safe_image_name(original_name)
             raise DonationValidationError(
-                "Image could not be compressed below 500 KB. Try a smaller image."
+                t("Image could not be compressed below 500 KB. Try a smaller image.")
             )
     except DonationValidationError:
         raise
     except (UnidentifiedImageError, OSError, ValueError):
         raise DonationValidationError(
-            "The uploaded file is not a valid JPEG, PNG or WebP image."
+            t("The uploaded file is not a valid JPEG, PNG or WebP image.")
         ) from None
 
 
@@ -391,7 +439,9 @@ def _lock_donor(session: Session, donor_id: int) -> User:
         select(User).where(User.id == donor_id).with_for_update()
     )
     if donor is None or donor.role != "donor" or not donor.is_active:
-        raise DonationPermissionError("Only an active donor account can manage donations.")
+        raise DonationPermissionError(
+            t("Only an active donor account can manage donations.")
+        )
     return donor
 
 
@@ -402,7 +452,7 @@ def _get_owned_donation(session: Session, donation_id: int, donor_id: int) -> Do
         .with_for_update()
     )
     if donation is None:
-        raise DonationNotFoundError("Donation not found.")
+        raise DonationNotFoundError(t("Donation not found."))
     return donation
 
 
@@ -688,9 +738,9 @@ def list_donations(
     category_clean = (category or "").strip().lower() or None
     status_clean = (status or "").strip().lower() or None
     if category_clean is not None and category_clean not in CATEGORIES:
-        raise DonationValidationError("Select a valid food category filter.")
+        raise DonationValidationError(t("Select a valid food category filter."))
     if status_clean is not None and status_clean not in DONATION_STATUSES:
-        raise DonationValidationError("Select a valid donation status filter.")
+        raise DonationValidationError(t("Select a valid donation status filter."))
 
     expire_overdue_donations(donor_id)
 
@@ -714,7 +764,7 @@ def get_donation(donation_id: int, donor_id: int) -> Donation:
             )
         )
         if donation is None:
-            raise DonationNotFoundError("Donation not found.")
+            raise DonationNotFoundError(t("Donation not found."))
         return donation
 
 
@@ -727,7 +777,7 @@ def get_status_history(donation_id: int, donor_id: int) -> list[StatusHistory]:
             )
         )
         if owned is None:
-            raise DonationNotFoundError("Donation not found.")
+            raise DonationNotFoundError(t("Donation not found."))
         return list(
             session.scalars(
                 select(StatusHistory)
@@ -744,14 +794,18 @@ def _state_blocks_edit(session: Session, donation: Donation) -> str | None:
     """Return a reason when the donation cannot be edited, else None."""
     if donation.status not in EDITABLE_STATUSES:
         if donation.status == "available":
-            return "This donation can no longer be edited."
-        label = STATUS_LABELS.get(donation.status, donation.status)
-        return f"This donation is {label.lower()} and can no longer be edited."
+            return t("This donation can no longer be edited.")
+        label = t(STATUS_LABELS.get(donation.status, donation.status)).lower()
+        return tf(
+            "This donation is {status} and can no longer be edited.", status=label
+        )
     if donation.last_consumption_time <= _now():
-        return "This donation has passed its last consumption time and cannot be edited."
+        return t(
+            "This donation has passed its last consumption time and cannot be edited."
+        )
     statuses = _allocation_statuses(session, donation.id)
     if any(s in LOCKING_ALLOCATION_STATUSES for s in statuses):
-        return (
+        return t(
             "This donation has food that was already collected or distributed "
             "and cannot be changed."
         )
@@ -761,13 +815,17 @@ def _state_blocks_edit(session: Session, donation: Donation) -> str | None:
 def _state_blocks_cancel(session: Session, donation: Donation) -> str | None:
     """Return a reason when the donation cannot be cancelled, else None."""
     if donation.status not in CANCELLABLE_STATUSES:
-        label = STATUS_LABELS.get(donation.status, donation.status)
-        return f"This donation is {label.lower()} and cannot be cancelled."
+        label = t(STATUS_LABELS.get(donation.status, donation.status)).lower()
+        return tf(
+            "This donation is {status} and cannot be cancelled.", status=label
+        )
     if donation.last_consumption_time <= _now():
-        return "This donation has passed its last consumption time and cannot be cancelled."
+        return t(
+            "This donation has passed its last consumption time and cannot be cancelled."
+        )
     statuses = _allocation_statuses(session, donation.id)
     if any(s in BLOCKING_CANCEL_ALLOCATION_STATUSES for s in statuses):
-        return (
+        return t(
             "An NGO has already scheduled or completed pickup for part of this "
             "donation, so it cannot be cancelled."
         )
@@ -819,7 +877,9 @@ def update_donation(
     The total quantity cannot go below the quantity already allocated.
     """
     if image_bytes is not None and remove_image:
-        raise DonationValidationError("Choose a new image or remove the image, not both.")
+        raise DonationValidationError(
+            t("Choose a new image or remove the image, not both.")
+        )
     image = prepare_image(image_bytes, image_mime_type, image_original_name)
 
     with get_session() as session:
@@ -852,7 +912,10 @@ def update_donation(
         allocated = _allocated_quantity(session, donation.id)
         if values.quantity_total < allocated:
             raise DonationValidationError(
-                f"Quantity cannot be less than the quantity already allocated ({allocated})."
+                tf(
+                    "Quantity cannot be less than the quantity already allocated ({allocated}).",
+                    allocated=allocated,
+                )
             )
 
         previous_status = donation.status

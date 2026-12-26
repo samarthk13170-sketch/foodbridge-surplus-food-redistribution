@@ -29,6 +29,7 @@ from database.models import (
     StatusHistory,
     User,
 )
+from utils.i18n import t, tf
 
 BCRYPT_ROUNDS = 12
 PASSWORD_MIN_LENGTH = 8
@@ -90,14 +91,22 @@ def validate_password(password: str) -> None:
     """Check the password rules and raise ValidationError when they fail."""
     if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
         raise ValidationError(
-            f"Password must be at least {PASSWORD_MIN_LENGTH} characters long."
+            tf(
+                "Password must be at least {min_length} characters long.",
+                min_length=PASSWORD_MIN_LENGTH,
+            )
         )
     if len(password.encode("utf-8")) > PASSWORD_MAX_BYTES:
         raise ValidationError(
-            f"Password is too long. Use {PASSWORD_MAX_BYTES} bytes or fewer."
+            tf(
+                "Password is too long. Use {max_bytes} bytes or fewer.",
+                max_bytes=PASSWORD_MAX_BYTES,
+            )
         )
     if not re.search(r"[A-Za-z]", password) or not re.search(r"[0-9]", password):
-        raise ValidationError("Password must contain at least one letter and one number.")
+        raise ValidationError(
+            t("Password must contain at least one letter and one number.")
+        )
 
 
 def hash_password(password: str) -> str:
@@ -124,7 +133,7 @@ def normalize_email(email: str | None) -> str:
     """Trim and lower-case an email address after checking its format."""
     cleaned = (email or "").strip().lower()
     if not cleaned or len(cleaned) > EMAIL_MAX_LENGTH or not EMAIL_REGEX.match(cleaned):
-        raise ValidationError("Enter a valid email address.")
+        raise ValidationError(t("Enter a valid email address."))
     return cleaned
 
 
@@ -135,7 +144,9 @@ def normalize_phone(phone: str | None) -> str | None:
         return None
     compact = re.sub(r"[\s\-()]", "", cleaned)
     if len(compact) > 20 or not PHONE_REGEX.match(compact):
-        raise ValidationError("Enter a valid phone number (7 to 15 digits, optional +).")
+        raise ValidationError(
+            t("Enter a valid phone number (7 to 15 digits, optional +).")
+        )
     return compact
 
 
@@ -150,24 +161,45 @@ def _clean_text(
     cleaned = "" if value is None else str(value).strip()
     if not cleaned:
         if required:
-            raise ValidationError(f"{field} is required.")
+            raise ValidationError(tf("{field} is required.", field=t(field)))
         return None
     if len(cleaned) < min_len:
-        raise ValidationError(f"{field} must be at least {min_len} characters long.")
+        raise ValidationError(
+            tf(
+                "{field} must be at least {min_len} characters long.",
+                field=t(field),
+                min_len=min_len,
+            )
+        )
     if max_len is not None and len(cleaned) > max_len:
-        raise ValidationError(f"{field} must be {max_len} characters or fewer.")
+        raise ValidationError(
+            tf(
+                "{field} must be {max_len} characters or fewer.",
+                field=t(field),
+                max_len=max_len,
+            )
+        )
     return cleaned
 
 
 def _parse_coordinate(value, field: str, low: float, high: float) -> float:
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise ValidationError(f"{field} is required.")
+        raise ValidationError(tf("{field} is required.", field=t(field)))
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise ValidationError(f"{field} must be a number.") from None
+        raise ValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not math.isfinite(number) or not (low <= number <= high):
-        raise ValidationError(f"{field} must be between {low:g} and {high:g}.")
+        raise ValidationError(
+            tf(
+                "{field} must be between {low:g} and {high:g}.",
+                field=t(field),
+                low=low,
+                high=high,
+            )
+        )
     return number
 
 
@@ -175,15 +207,29 @@ def _parse_positive_decimal(
     value, field: str, *, minimum: Decimal, maximum: Decimal | None = None
 ) -> Decimal:
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise ValidationError(f"{field} is required.")
+        raise ValidationError(tf("{field} is required.", field=t(field)))
     try:
         number = Decimal(str(value))
     except (InvalidOperation, ValueError):
-        raise ValidationError(f"{field} must be a number.") from None
+        raise ValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not number.is_finite() or number < minimum:
-        raise ValidationError(f"{field} must be at least {minimum}.")
+        raise ValidationError(
+            tf(
+                "{field} must be at least {minimum}.",
+                field=t(field),
+                minimum=minimum,
+            )
+        )
     if maximum is not None and number > maximum:
-        raise ValidationError(f"{field} must be {maximum} or less.")
+        raise ValidationError(
+            tf(
+                "{field} must be {maximum} or less.",
+                field=t(field),
+                maximum=maximum,
+            )
+        )
     return number
 
 
@@ -192,7 +238,9 @@ def _normalize_pincode(pincode: str | None) -> str | None:
     if cleaned is None:
         return None
     if not PINCODE_REGEX.match(cleaned):
-        raise ValidationError("Enter a valid pincode (3 to 10 letters or digits).")
+        raise ValidationError(
+            t("Enter a valid pincode (3 to 10 letters or digits).")
+        )
     return cleaned
 
 
@@ -222,19 +270,21 @@ class _ProfileValues:
         self.latitude = _parse_coordinate(latitude, "Latitude", -90.0, 90.0)
         self.longitude = _parse_coordinate(longitude, "Longitude", -180.0, 180.0)
         if self.latitude == 0 and self.longitude == 0:
-            raise ValidationError("Enter the real latitude and longitude, not 0, 0.")
+            raise ValidationError(
+                t("Enter the real latitude and longitude, not 0, 0.")
+            )
 
 
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 def _duplicate_email() -> DuplicateEmailError:
-    return DuplicateEmailError("An account with this email already exists.")
+    return DuplicateEmailError(t("An account with this email already exists."))
 
 
 def _duplicate_registration_number() -> DuplicateRegistrationNumberError:
     return DuplicateRegistrationNumberError(
-        "An NGO with this registration number already exists."
+        t("An NGO with this registration number already exists.")
     )
 
 
@@ -260,7 +310,7 @@ def register_donor(
     phone_clean = normalize_phone(phone)
     donor_type_clean = (donor_type or "").strip().lower()
     if donor_type_clean not in DONOR_TYPES:
-        raise ValidationError("Select a valid donor type.")
+        raise ValidationError(t("Select a valid donor type."))
     profile_values = _ProfileValues(
         organization_name=organization_name,
         contact_person=contact_person,
@@ -443,11 +493,11 @@ def register_ngo(
 def authenticate(email: str, password: str) -> User:
     """Check the email and password. Return the active User on success."""
     if not email or not password:
-        raise InvalidCredentialsError("Invalid email or password.")
+        raise InvalidCredentialsError(t("Invalid email or password."))
     try:
         normalized = normalize_email(email)
     except ValidationError:
-        raise InvalidCredentialsError("Invalid email or password.") from None
+        raise InvalidCredentialsError(t("Invalid email or password.")) from None
 
     with get_session() as session:
         user = session.scalar(
@@ -458,13 +508,13 @@ def authenticate(email: str, password: str) -> User:
         if user is None:
             # Do a dummy check so unknown emails take similar time.
             bcrypt.checkpw(password.encode("utf-8")[:PASSWORD_MAX_BYTES], _dummy_hash())
-            raise InvalidCredentialsError("Invalid email or password.")
+            raise InvalidCredentialsError(t("Invalid email or password."))
 
         if not verify_password(password, user.password_hash):
-            raise InvalidCredentialsError("Invalid email or password.")
+            raise InvalidCredentialsError(t("Invalid email or password."))
         if not user.is_active:
             raise InactiveAccountError(
-                "This account is inactive. Contact a FoodBridge administrator."
+                t("This account is inactive. Contact a FoodBridge administrator.")
             )
 
         from datetime import datetime, timezone

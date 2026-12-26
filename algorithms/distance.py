@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 
+from utils.i18n import t, tf
+
 EARTH_RADIUS_KM = 6371.0
 DEFAULT_AVG_SPEED_KMH = 30.0
 KM_PER_DEGREE_LATITUDE = math.radians(1.0) * EARTH_RADIUS_KM
@@ -22,13 +24,19 @@ class DistanceValidationError(ValueError):
 
 def _to_finite_float(value, field: str) -> float:
     if value is None or isinstance(value, bool):
-        raise DistanceValidationError(f"{field} is required and must be a number.")
+        raise DistanceValidationError(
+            tf("{field} is required and must be a number.", field=t(field))
+        )
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise DistanceValidationError(f"{field} must be a number.") from None
+        raise DistanceValidationError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not math.isfinite(number):
-        raise DistanceValidationError(f"{field} must be a finite number.")
+        raise DistanceValidationError(
+            tf("{field} must be a finite number.", field=t(field))
+        )
     return number
 
 
@@ -41,9 +49,9 @@ def validate_coordinates(latitude, longitude) -> tuple[float, float]:
     lat = _to_finite_float(latitude, "Latitude")
     lon = _to_finite_float(longitude, "Longitude")
     if not (-90.0 <= lat <= 90.0):
-        raise DistanceValidationError("Latitude must be between -90 and 90.")
+        raise DistanceValidationError(t("Latitude must be between -90 and 90."))
     if not (-180.0 <= lon <= 180.0):
-        raise DistanceValidationError("Longitude must be between -180 and 180.")
+        raise DistanceValidationError(t("Longitude must be between -180 and 180."))
     return lat, lon
 
 
@@ -86,9 +94,11 @@ def travel_minutes(distance_km, speed_kmh=DEFAULT_AVG_SPEED_KMH) -> float:
     distance = _to_finite_float(distance_km, "Distance")
     speed = _to_finite_float(speed_kmh, "Average speed")
     if distance < 0:
-        raise DistanceValidationError("Distance cannot be negative.")
+        raise DistanceValidationError(t("Distance cannot be negative."))
     if speed <= 0:
-        raise DistanceValidationError("Average speed must be greater than zero.")
+        raise DistanceValidationError(
+            t("Average speed must be greater than zero.")
+        )
     return (distance / speed) * 60.0
 
 
@@ -114,7 +124,7 @@ def bounding_box(latitude, longitude, radius_km) -> tuple[float, float, float, f
     lat, lon = validate_coordinates(latitude, longitude)
     radius = _to_finite_float(radius_km, "Radius")
     if radius < 0:
-        raise DistanceValidationError("Radius cannot be negative.")
+        raise DistanceValidationError(t("Radius cannot be negative."))
 
     lat_delta = radius / KM_PER_DEGREE_LATITUDE
     cos_lat = math.cos(math.radians(lat))

@@ -30,6 +30,7 @@ from services.allocation_service import (
 )
 from services.auth_service import register_donor, register_ngo
 from services.donation_service import create_donation, get_donation
+from utils.time_utils import IST, to_utc
 from tests.conftest import donor_kwargs, make_test_email, ngo_kwargs
 
 
@@ -276,6 +277,39 @@ def test_pickup_transitions_and_time_validation(test_accounts):
 
     with pytest.raises(AllocationStateError):
         mark_collected(alloc.id, ngo.id)
+
+
+def test_schedule_pickup_treats_naive_time_as_ist(test_accounts):
+    admin = _admin(test_accounts)
+    donor = _donor(test_accounts)
+    ngo = _ngo(test_accounts, admin=admin)
+    donation = _donation(donor.id, quantity=20)
+    alloc = accept_donation(ngo_id=ngo.id, donation_id=donation.id, quantity=10)
+
+    now_ist = datetime.now(IST).replace(tzinfo=None, microsecond=0)
+    pickup = now_ist + timedelta(hours=2)
+    scheduled = schedule_pickup(alloc.id, ngo.id, pickup)
+    assert scheduled.pickup_scheduled_at == to_utc(pickup)
+
+
+def test_unverified_ngo_cannot_list_or_manage_allocations(test_accounts):
+    admin = _admin(test_accounts)
+    donor = _donor(test_accounts)
+    verified_ngo = _ngo(test_accounts, admin=admin)
+    pending_ngo = _ngo(test_accounts, verified=False)
+    donation = _donation(donor.id, quantity=20)
+    alloc = accept_donation(
+        ngo_id=verified_ngo.id, donation_id=donation.id, quantity=5
+    )
+
+    with pytest.raises(AllocationPermissionError):
+        list_available_donations(pending_ngo.id)
+    with pytest.raises(AllocationPermissionError):
+        list_ngo_allocations(pending_ngo.id)
+    with pytest.raises(AllocationPermissionError):
+        get_allocation(alloc.id, pending_ngo.id)
+    with pytest.raises(AllocationPermissionError):
+        list_available_donations(donor.id)
 
 
 def test_collection_quantity_rules_and_distribution(test_accounts):

@@ -6,15 +6,25 @@ and donation monitoring for administrators.
 
 from __future__ import annotations
 
+import time
+
 from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database.db import get_session
 from database.models import Allocation, Donation, NgoProfile, StatusHistory, User
+from services.auth_service import (
+    ValidationError as AuthValidationError,
+    hash_password,
+    normalize_email,
+    normalize_phone,
+)
 from services.notification_service import send_notification_safely
+from utils.i18n import t
 
 
 class AdminError(Exception):
@@ -38,14 +48,18 @@ def _lock_admin(session, admin_id):
         select(User).where(User.id == admin_id).with_for_update()
     )
     if user is None or user.role != "admin" or not user.is_active:
-        raise AdminPermissionError("Only an active administrator can perform this action.")
+        raise AdminPermissionError(
+            t("Only an active administrator can perform this action.")
+        )
     return user
 
 
 def _require_admin(session, admin_id):
     user = session.scalar(select(User).where(User.id == admin_id))
     if user is None or user.role != "admin" or not user.is_active:
-        raise AdminPermissionError("Only an active administrator can perform this action.")
+        raise AdminPermissionError(
+            t("Only an active administrator can perform this action.")
+        )
     return user
 
 
@@ -54,7 +68,7 @@ def _lock_user(session, user_id):
         select(User).where(User.id == user_id).with_for_update()
     )
     if user is None:
-        raise AdminValidationError("User not found.")
+        raise AdminValidationError(t("User not found."))
     return user
 
 
@@ -140,6 +154,47 @@ def get_admin_dashboard_stats(admin_id):
         }
 
 
+# Simple in-process cache for public impact stats (read-only, not user-specific).
+_STATS_CACHE: dict | None = None
+_STATS_AGE_LIMIT = 30  # seconds
+
+
+def get_public_impact_stats():
+    """Return real public homepage statistics without requiring a login.
+
+    Counts come from the live database. Missing data returns zeros.
+    Results are cached for 30 seconds to reduce database load.
+    """
+    global _STATS_CACHE
+    now = time.time()
+    if _STATS_CACHE is not None and (now - _STATS_CACHE["timestamp"]) < _STATS_AGE_LIMIT:
+        return _STATS_CACHE["stats"]
+    with get_session() as session:
+        total_donations = session.scalar(
+            select(func.count()).select_from(Donation)
+        ) or 0
+        completed_donations = session.scalar(
+            select(func.count())
+            .select_from(Donation)
+            .where(Donation.status == "distributed")
+        ) or 0
+        registered_donors = session.scalar(
+            select(func.count()).select_from(User).where(User.role == "donor")
+        ) or 0
+        verified_ngos = session.scalar(
+            select(func.count())
+            .select_from(NgoProfile)
+            .where(NgoProfile.verification_status == "verified")
+        ) or 0
+    _STATS_CACHE = {"stats": {
+        "total_donations": int(total_donations),
+        "completed_donations": int(completed_donations),
+        "registered_donors": int(registered_donors),
+        "verified_ngos": int(verified_ngos),
+    }, "timestamp": now}
+    return _STATS_CACHE["stats"]
+
+
 # ---------------------------------------------------------------------------
 # NGO verification management
 # ---------------------------------------------------------------------------
@@ -160,7 +215,7 @@ def list_pending_ngos(admin_id):
 def list_ngos_by_status(admin_id, status):
     """Return NGOs filtered by verification status."""
     if status not in ("pending", "verified", "rejected"):
-        raise AdminValidationError("Select a valid verification status.")
+        raise AdminValidationError(t("Select a valid verification status."))
     with get_session() as session:
         _require_admin(session, admin_id)
         statement = (
@@ -179,12 +234,12 @@ def approve_ngo(admin_id, ngo_user_id):
         admin = _lock_admin(session, admin_id)
         user = _lock_user(session, ngo_user_id)
         if user.role != "ngo":
-            raise AdminValidationError("This user is not an NGO.")
+            raise AdminValidationError(t("This user is not an NGO."))
         profile = user.ngo_profile
         if profile is None:
-            raise AdminValidationError("NGO profile not found.")
+            raise AdminValidationError(t("NGO profile not found."))
         if profile.verification_status == "verified":
-            raise AdminValidationError("This NGO is already verified.")
+            raise AdminValidationError(t("This NGO is already verified."))
 
         previous = profile.verification_status
         profile.verification_status = "verified"
@@ -213,18 +268,22 @@ def reject_ngo(admin_id, ngo_user_id, reason):
     """Reject an NGO's verification with a reason."""
     reason_clean = (reason or "").strip()
     if not reason_clean or len(reason_clean) < 3:
-        raise AdminValidationError("Rejection reason must be at least 3 characters.")
+        raise AdminValidationError(
+            t("Rejection reason must be at least 3 characters.")
+        )
     if len(reason_clean) > 500:
-        raise AdminValidationError("Rejection reason must be 500 characters or fewer.")
+        raise AdminValidationError(
+            t("Rejection reason must be 500 characters or fewer.")
+        )
 
     with get_session() as session:
         admin = _lock_admin(session, admin_id)
         user = _lock_user(session, ngo_user_id)
         if user.role != "ngo":
-            raise AdminValidationError("This user is not an NGO.")
+            raise AdminValidationError(t("This user is not an NGO."))
         profile = user.ngo_profile
         if profile is None:
-            raise AdminValidationError("NGO profile not found.")
+            raise AdminValidationError(t("NGO profile not found."))
 
         previous = profile.verification_status
         profile.verification_status = "rejected"
@@ -272,11 +331,68 @@ def list_all_users(admin_id, *, role=None, is_active=None):
         statement = select(User).order_by(User.created_at.desc(), User.id.desc())
         if role is not None:
             if role not in ("donor", "ngo", "admin"):
-                raise AdminValidationError("Select a valid role filter.")
+                raise AdminValidationError(t("Select a valid role filter."))
             statement = statement.where(User.role == role)
         if is_active is not None:
             statement = statement.where(User.is_active == is_active)
         return list(session.scalars(statement).all())
+
+
+def create_admin_account(admin_id, *, email, password, full_name, phone=None):
+    """Create another administrator account. Only an active admin can do this."""
+    with get_session() as session:
+        admin = _lock_admin(session, admin_id)
+
+        email_clean = normalize_email(email)
+        full_name_clean = (full_name or "").strip()
+        if not full_name_clean:
+            raise AdminValidationError(t("Full name is required."))
+        if len(full_name_clean) > 150:
+            raise AdminValidationError(
+                t("Full name must be 150 characters or fewer.")
+            )
+        try:
+            phone_clean = normalize_phone(phone)
+        except AuthValidationError as exc:
+            raise AdminValidationError(str(exc)) from None
+        try:
+            password_hash = hash_password(password)
+        except AuthValidationError as exc:
+            raise AdminValidationError(str(exc)) from None
+
+        if session.scalar(
+            select(User.id).where(func.lower(User.email) == email_clean)
+        ):
+            raise AdminValidationError(t("An account with this email already exists."))
+
+        new_admin = User(
+            email=email_clean,
+            password_hash=password_hash,
+            full_name=full_name_clean,
+            phone=phone_clean,
+            role="admin",
+            is_active=True,
+        )
+        session.add(new_admin)
+        try:
+            session.flush()
+        except IntegrityError:
+            raise AdminValidationError(
+                t("An account with this email already exists.")
+            ) from None
+
+        session.add(
+            StatusHistory(
+                entity_type="user",
+                user_id=new_admin.id,
+                previous_status=None,
+                new_status="active",
+                changed_by=admin.id,
+                note="Administrator account created by administrator.",
+            )
+        )
+        session.flush()
+        return new_admin
 
 
 def toggle_user_active(admin_id, user_id):
@@ -285,9 +401,13 @@ def toggle_user_active(admin_id, user_id):
         admin = _lock_admin(session, admin_id)
         user = _lock_user(session, user_id)
         if user.id == admin.id:
-            raise AdminValidationError("You cannot deactivate your own account.")
+            raise AdminValidationError(
+                t("You cannot deactivate your own account.")
+            )
         if user.role == "admin":
-            raise AdminValidationError("Administrator accounts cannot be deactivated.")
+            raise AdminValidationError(
+                t("Administrator accounts cannot be deactivated.")
+            )
 
         previous = "active" if user.is_active else "inactive"
         user.is_active = not user.is_active
@@ -332,11 +452,11 @@ def list_all_donations(admin_id, *, status=None, category=None):
         statement = select(Donation).order_by(Donation.created_at.desc(), Donation.id.desc())
         if status is not None:
             if status not in ("available", "partially_allocated", "fully_allocated", "distributed", "expired", "cancelled"):
-                raise AdminValidationError("Select a valid donation status filter.")
+                raise AdminValidationError(t("Select a valid donation status filter."))
             statement = statement.where(Donation.status == status)
         if category is not None:
             if category not in ("cooked_meals", "bakery", "fruits_vegetables", "dairy", "packaged_food", "beverages", "other"):
-                raise AdminValidationError("Select a valid donation category filter.")
+                raise AdminValidationError(t("Select a valid donation category filter."))
             statement = statement.where(Donation.category == category)
         return list(session.scalars(statement).all())
 
@@ -348,7 +468,9 @@ def list_all_allocations(admin_id, *, status=None):
         statement = select(Allocation).order_by(Allocation.created_at.desc(), Allocation.id.desc())
         if status is not None:
             if status not in ("accepted", "pickup_scheduled", "collected", "distributed", "cancelled", "expired"):
-                raise AdminValidationError("Select a valid allocation status filter.")
+                raise AdminValidationError(
+                    t("Select a valid allocation status filter.")
+                )
             statement = statement.where(Allocation.status == status)
         return list(session.scalars(statement).all())
 
@@ -365,7 +487,7 @@ def get_ngo_profile(user_id):
             )
         )
         if user is None or user.role != "ngo":
-            raise AdminValidationError("NGO not found.")
+            raise AdminValidationError(t("NGO not found."))
         return user
 
 
@@ -379,15 +501,19 @@ def update_ngo_profile(ngo_id, *, organization_name=None, contact_person=None,
             select(User).where(User.id == ngo_id).with_for_update()
         )
         if user is None or user.role != "ngo" or not user.is_active:
-            raise AdminPermissionError("Only an active NGO account can update its profile.")
+            raise AdminPermissionError(
+                t("Only an active NGO account can update its profile.")
+            )
         profile = user.ngo_profile
         if profile is None:
-            raise AdminValidationError("NGO profile not found.")
+            raise AdminValidationError(t("NGO profile not found."))
 
         if organization_name is not None:
             cleaned = (organization_name or "").strip()
             if not cleaned or len(cleaned) > 200:
-                raise AdminValidationError("Organization name must be 1 to 200 characters.")
+                raise AdminValidationError(
+                    t("Organization name must be 1 to 200 characters.")
+                )
             profile.organization_name = cleaned
         if contact_person is not None:
             cleaned = (contact_person or "").strip()
@@ -395,12 +521,12 @@ def update_ngo_profile(ngo_id, *, organization_name=None, contact_person=None,
         if address is not None:
             cleaned = (address or "").strip()
             if not cleaned:
-                raise AdminValidationError("Address is required.")
+                raise AdminValidationError(t("Address is required."))
             profile.address = cleaned
         if city is not None:
             cleaned = (city or "").strip()
             if not cleaned or len(cleaned) > 100:
-                raise AdminValidationError("City must be 1 to 100 characters.")
+                raise AdminValidationError(t("City must be 1 to 100 characters."))
             profile.city = cleaned
         if state is not None:
             cleaned = (state or "").strip()
@@ -411,22 +537,26 @@ def update_ngo_profile(ngo_id, *, organization_name=None, contact_person=None,
         if latitude is not None:
             lat = float(latitude)
             if lat < -90 or lat > 90:
-                raise AdminValidationError("Latitude must be between -90 and 90.")
+                raise AdminValidationError(t("Latitude must be between -90 and 90."))
             profile.latitude = lat
         if longitude is not None:
             lon = float(longitude)
             if lon < -180 or lon > 180:
-                raise AdminValidationError("Longitude must be between -180 and 180.")
+                raise AdminValidationError(t("Longitude must be between -180 and 180."))
             profile.longitude = lon
         if service_area_km is not None:
             area = Decimal(str(service_area_km))
             if area < 1 or area > 200:
-                raise AdminValidationError("Service area must be between 1 and 200 km.")
+                raise AdminValidationError(
+                    t("Service area must be between 1 and 200 km.")
+                )
             profile.service_area_km = area
         if daily_capacity_portions is not None:
             cap = Decimal(str(daily_capacity_portions))
             if cap <= 0:
-                raise AdminValidationError("Daily capacity must be greater than zero.")
+                raise AdminValidationError(
+                    t("Daily capacity must be greater than zero.")
+                )
             profile.daily_capacity_portions = cap
         if is_accepting is not None:
             profile.is_accepting = bool(is_accepting)
@@ -445,7 +575,7 @@ def get_ngo_dashboard_stats(ngo_id):
             select(User).where(User.id == ngo_id)
         )
         if user is None or user.role != "ngo":
-            raise AdminPermissionError("NGO not found.")
+            raise AdminPermissionError(t("NGO not found."))
 
         profile = user.ngo_profile
 

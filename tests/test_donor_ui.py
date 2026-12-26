@@ -57,6 +57,10 @@ def test_donor_creates_donation_from_form(test_accounts):
     assert not at.exception
     assert any("posted with status" in s.value for s in at.success)
 
+    # Switch to My donations tab to verify the new donation appears.
+    at.session_state["donor_tabs"] = "My donations"
+    at.run()
+
     donations = list_donations(user.id)
     assert len(donations) == 1
     assert donations[0].food_name == "Dal and rice"
@@ -96,7 +100,9 @@ def test_donor_cancels_donation_from_list(test_accounts):
         storage_instructions="Keep dry and sealed.",
     )
 
-    at = _new_app_for(user).run()
+    at = _new_app_for(user)
+    at.session_state["donor_tabs"] = "My donations"
+    at.run()
     assert any("Bread boxes" in expander.label for expander in at.expander)
     at.text_input(key=f"cancel_{donation.id}_reason").set_value("Kept for staff")
     next(b for b in at.button if b.label == "Cancel donation").click().run()

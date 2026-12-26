@@ -21,6 +21,7 @@ from algorithms.distance import (
     travel_minutes,
     validate_coordinates,
 )
+from utils.i18n import t, tf
 
 DISTANCE_WEIGHT = 0.40
 URGENCY_WEIGHT = 0.40
@@ -55,13 +56,19 @@ class MatchScore:
 
 def _require_number(value, field: str) -> float:
     if value is None or isinstance(value, bool):
-        raise MatchScoringError(f"{field} is required and must be a number.")
+        raise MatchScoringError(
+            tf("{field} is required and must be a number.", field=t(field))
+        )
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise MatchScoringError(f"{field} must be a number.") from None
+        raise MatchScoringError(
+            tf("{field} must be a number.", field=t(field))
+        ) from None
     if not math.isfinite(number):
-        raise MatchScoringError(f"{field} must be a finite number.")
+        raise MatchScoringError(
+            tf("{field} must be a finite number.", field=t(field))
+        )
     return number
 
 
@@ -72,7 +79,9 @@ def _bound_score(value: float) -> float:
 def _require_score(value, field: str) -> float:
     score = _require_number(value, field)
     if not (MIN_SCORE <= score <= MAX_SCORE):
-        raise MatchScoringError(f"{field} must be between 0 and 100.")
+        raise MatchScoringError(
+            tf("{field} must be between 0 and 100.", field=t(field))
+        )
     return score
 
 
@@ -85,9 +94,9 @@ def distance_score(distance_km, service_area_km) -> float:
     distance = _require_number(distance_km, "Distance")
     area = _require_number(service_area_km, "Service area")
     if distance < 0:
-        raise MatchScoringError("Distance cannot be negative.")
+        raise MatchScoringError(t("Distance cannot be negative."))
     if area <= 0:
-        raise MatchScoringError("Service area must be greater than zero.")
+        raise MatchScoringError(t("Service area must be greater than zero."))
     ratio = min(distance / area, 1.0)
     return _bound_score(MAX_SCORE * (1.0 - ratio))
 
@@ -102,7 +111,7 @@ def urgency_score(minutes_left, window_hours=URGENCY_WINDOW_HOURS) -> float:
     minutes = _require_number(minutes_left, "Minutes left")
     window = _require_number(window_hours, "Urgency window")
     if window <= 0:
-        raise MatchScoringError("Urgency window must be greater than zero.")
+        raise MatchScoringError(t("Urgency window must be greater than zero."))
     hours_left = max(0.0, minutes) / 60.0
     ratio = min(hours_left / window, 1.0)
     return _bound_score(MAX_SCORE * (1.0 - ratio))
@@ -188,25 +197,31 @@ def score_pair(
     minutes = _require_number(minutes_left, "Minutes left")
     if minutes <= 0:
         raise MatchInfeasibleError(
-            "Donation has passed its last consumption time."
+            t("Donation has passed its last consumption time.")
         )
     area = _require_number(service_area_km, "Service area")
     if area <= 0:
-        raise MatchScoringError("Service area must be greater than zero.")
+        raise MatchScoringError(t("Service area must be greater than zero."))
 
     distance = haversine_km(
         ngo_latitude, ngo_longitude, pickup_latitude, pickup_longitude
     )
     if distance > area:
         raise MatchInfeasibleError(
-            f"NGO is {distance:.1f} km away, beyond the service area of {area:g} km."
+            tf(
+                "NGO is {distance:.1f} km away, beyond the service area of {area:g} km.",
+                distance=distance,
+                area=area,
+            )
         )
 
     travel = travel_minutes(distance, average_speed_kmh)
     if travel >= minutes:
         raise MatchInfeasibleError(
-            "Estimated travel time is not enough to collect before the "
-            "last consumption time."
+            t(
+                "Estimated travel time is not enough to collect before the "
+                "last consumption time."
+            )
         )
 
     dist_score = round(distance_score(distance, area), 1)
@@ -217,14 +232,21 @@ def score_pair(
 
     hours_left = minutes / 60.0
     reasons = [
-        (
-            f"Distance: {distance:.1f} km of {area:g} km service area; "
-            f"estimated travel {travel:.0f} minutes at {average_speed_kmh:g} km/h "
-            "straight-line."
+        tf(
+            "Distance: {distance:.1f} km of {area:g} km service area; "
+            "estimated travel {travel:.0f} minutes at {speed:g} km/h "
+            "straight-line.",
+            distance=distance,
+            area=area,
+            travel=travel,
+            speed=average_speed_kmh,
         ),
-        (
-            f"Urgency: {hours_left:.1f} hours left before last consumption "
-            f"time; {urg_score:.1f} of 100 on a {urgency_window_hours:g}-hour window."
+        tf(
+            "Urgency: {hours:.1f} hours left before last consumption "
+            "time; {urgency:.1f} of 100 on a {window:g}-hour window.",
+            hours=hours_left,
+            urgency=urg_score,
+            window=urgency_window_hours,
         ),
     ]
     if cap_score is not None:
@@ -232,26 +254,49 @@ def score_pair(
         needed_value = _require_number(portions_needed, "Portions needed")
         if open_value >= needed_value:
             reasons.append(
-                f"Capacity: open capacity {open_value:.1f} portions covers the "
-                f"{needed_value:.1f} portions needed; {cap_score:.1f} of 100."
+                tf(
+                    "Capacity: open capacity {open:.1f} portions covers the "
+                    "{needed:.1f} portions needed; {score:.1f} of 100.",
+                    open=open_value,
+                    needed=needed_value,
+                    score=cap_score,
+                )
             )
         else:
             reasons.append(
-                f"Capacity: open capacity {open_value:.1f} of "
-                f"{needed_value:.1f} portions needed; {cap_score:.1f} of 100."
+                tf(
+                    "Capacity: open capacity {open:.1f} of "
+                    "{needed:.1f} portions needed; {score:.1f} of 100.",
+                    open=open_value,
+                    needed=needed_value,
+                    score=cap_score,
+                )
             )
         reasons.append(
-            f"Priority: 0.40 x {dist_score:.1f} + 0.40 x {urg_score:.1f} + "
-            f"0.20 x {cap_score:.1f} = {total:.1f} of 100."
+            tf(
+                "Priority: 0.40 x {distance:.1f} + 0.40 x {urgency:.1f} + "
+                "0.20 x {capacity:.1f} = {total:.1f} of 100.",
+                distance=dist_score,
+                urgency=urg_score,
+                capacity=cap_score,
+                total=total,
+            )
         )
     else:
         reasons.append(
-            "Capacity: portion data is missing or invalid; capacity score is "
-            "not available and counts as 0 points."
+            t(
+                "Capacity: portion data is missing or invalid; capacity score is "
+                "not available and counts as 0 points."
+            )
         )
         reasons.append(
-            f"Priority: 0.40 x {dist_score:.1f} + 0.40 x {urg_score:.1f} + "
-            f"0.20 x 0.0 (capacity unavailable) = {total:.1f} of 100."
+            tf(
+                "Priority: 0.40 x {distance:.1f} + 0.40 x {urgency:.1f} + "
+                "0.20 x 0.0 (capacity unavailable) = {total:.1f} of 100.",
+                distance=dist_score,
+                urgency=urg_score,
+                total=total,
+            )
         )
 
     return MatchScore(

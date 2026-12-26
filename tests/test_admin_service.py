@@ -316,3 +316,29 @@ def test_update_ngo_profile_validates_and_restricts_roles(test_accounts):
 
     with pytest.raises(AdminPermissionError):
         update_ngo_profile(donor.id, city="Pune")
+    with pytest.raises(AdminPermissionError):
+        update_ngo_profile(admin.id, city="Pune")
+
+
+def test_update_ngo_profile_only_changes_target_and_keeps_verification(test_accounts):
+    admin = _admin(test_accounts)
+    ngo = _ngo(test_accounts)
+    other_ngo = _ngo(test_accounts)
+    approve_ngo(admin.id, ngo.id)
+
+    updated = update_ngo_profile(
+        ngo.id, city="Nagpur", is_accepting=False
+    )
+    assert updated.city == "Nagpur"
+    assert updated.is_accepting is False
+    assert updated.verification_status == "verified"
+
+    with get_session() as session:
+        from database.models import NgoProfile
+
+        other = session.scalar(
+            select(NgoProfile).where(NgoProfile.user_id == other_ngo.id)
+        )
+        assert other.city == "Pune"
+        assert other.is_accepting is True
+        assert other.verification_status == "pending"

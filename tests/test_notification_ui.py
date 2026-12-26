@@ -98,7 +98,9 @@ def test_donor_notifications_own_only_newest_first_and_read_actions(test_account
         notification_type="info",
     )
 
-    at = _new_app_for(donor).run()
+    at = _new_app_for(donor)
+    at.session_state["donor_tabs"] = "Notifications"
+    at.run()
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
     assert "Notifications" in tab_labels
@@ -126,7 +128,9 @@ def test_donor_notifications_own_only_newest_first_and_read_actions(test_account
     assert rows[second.id].is_read is False
     assert rows[first.id].read_at is not None
 
-    at = _new_app_for(donor).run()
+    at = _new_app_for(donor)
+    at.session_state["donor_tabs"] = "Notifications"
+    at.run()
     labels = [expander.label for expander in at.expander]
     assert any("[Read]" in label and "First notice" in label for label in labels)
     assert _unread_metric(at) == "1"
@@ -138,7 +142,9 @@ def test_donor_notifications_own_only_newest_first_and_read_actions(test_account
     assert all(row.is_read for row in get_user_notifications(user_id=donor.id))
 
     # Refresh reruns without errors and keeps the history visible.
-    at = _new_app_for(donor).run()
+    at = _new_app_for(donor)
+    at.session_state["donor_tabs"] = "Notifications"
+    at.run()
     assert _unread_metric(at) == "0"
     next(b for b in at.button if b.label == "Refresh notifications").click().run()
     assert not at.exception
@@ -166,7 +172,9 @@ def test_ngo_notifications_show_verification_and_allocation_updates(test_account
         notification_type="info",
     )
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Notifications"
+    at.run()
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
     assert "Notifications" in tab_labels
@@ -187,7 +195,9 @@ def test_ngo_notifications_show_verification_and_allocation_updates(test_account
 
 def test_pending_ngo_sees_verification_notification(test_accounts):
     ngo = _ngo(test_accounts, verified=False)
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_pending_tabs"] = "Notifications"
+    at.run()
     assert not at.exception
     assert [tab.label for tab in at.tabs] == ["Profile", "Notifications"]
     body = _rendered_text(at)
@@ -218,7 +228,9 @@ def test_admin_notifications_show_only_own_history(test_accounts):
         notification_type="info",
     )
 
-    at = _new_app_for(admin).run()
+    at = _new_app_for(admin)
+    at.session_state["admin_tabs"] = "Notifications"
+    at.run()
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
     for label in (

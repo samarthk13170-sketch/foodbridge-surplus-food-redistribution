@@ -37,6 +37,7 @@ from services.donation_service import (
     OPEN_STATUSES,
     expire_overdue_donations,
 )
+from utils.i18n import t, tf
 
 # Statuses that block a second claim on the same donation by the same NGO.
 # Matches the existing service check and unique index.
@@ -204,17 +205,17 @@ def find_matching_donations(
     if category is not None:
         category_clean = str(category).strip().lower()
         if category_clean not in CATEGORIES:
-            raise MatchingValidationError("Select a valid food category filter.")
+            raise MatchingValidationError(t("Select a valid food category filter."))
     food_type_clean = None
     if food_type is not None:
         food_type_clean = str(food_type).strip().lower()
         if food_type_clean not in FOOD_TYPES:
-            raise MatchingValidationError("Select a valid food type filter.")
+            raise MatchingValidationError(t("Select a valid food type filter."))
     if max_distance_km is not None:
         max_distance_clean = _positive_float(max_distance_km)
         if max_distance_clean is None:
             raise MatchingValidationError(
-                "Maximum distance must be a number greater than zero."
+                t("Maximum distance must be a number greater than zero.")
             )
         max_distance_clean = min(max_distance_clean, MAX_SERVICE_AREA_KM)
     else:
@@ -226,7 +227,10 @@ def find_matching_donations(
         or limit > MAX_RESULT_LIMIT
     ):
         raise MatchingValidationError(
-            f"Limit must be a whole number between 1 and {MAX_RESULT_LIMIT}."
+            tf(
+                "Limit must be a whole number between 1 and {max_limit}.",
+                max_limit=MAX_RESULT_LIMIT,
+            )
         )
 
     with get_session() as session:
@@ -556,7 +560,10 @@ def list_donations_for_matching_admin(admin_id, *, limit=DONATION_CANDIDATE_LIMI
         or limit > MAX_RESULT_LIMIT
     ):
         raise MatchingValidationError(
-            f"Limit must be a whole number between 1 and {MAX_RESULT_LIMIT}."
+            tf(
+                "Limit must be a whole number between 1 and {max_limit}.",
+                max_limit=MAX_RESULT_LIMIT,
+            )
         )
     now = _now()
     with get_session() as session:
@@ -618,7 +625,7 @@ def list_donations_for_matching_donor(donor_id):
             or caller.role != "donor"
         ):
             raise MatchingPermissionError(
-                "Only an active donor account can view matching donations."
+                t("Only an active donor account can view matching donations.")
             )
     expire_overdue_donations(donor_id)
     now = _now()
@@ -659,12 +666,12 @@ def _get_active_verified_ngo(session, ngo_id) -> User:
     ngo = session.scalar(select(User).where(User.id == ngo_id))
     if ngo is None or ngo.role != "ngo" or not ngo.is_active:
         raise MatchingPermissionError(
-            "Only an active NGO account can view matching donations."
+            t("Only an active NGO account can view matching donations.")
         )
     profile = ngo.ngo_profile
     if profile is None or profile.verification_status != "verified":
         raise MatchingPermissionError(
-            "Your NGO must be verified before you can view matching donations."
+            t("Your NGO must be verified before you can view matching donations.")
         )
     return ngo
 
@@ -697,7 +704,7 @@ def _load_donation_for_matching(session, donation_id):
         ).where(Donation.id == donation_id)
     ).first()
     if row is None:
-        raise MatchingNotFoundError("Donation not found.")
+        raise MatchingNotFoundError(t("Donation not found."))
     return row
 
 
@@ -711,12 +718,14 @@ def _authorize_donation_matcher(session, donation, user_id) -> None:
         or caller.role not in ("donor", "admin")
     ):
         raise MatchingPermissionError(
-            "Only the donation's donor or an active administrator can view "
-            "matching NGOs."
+            t(
+                "Only the donation's donor or an active administrator can view "
+                "matching NGOs."
+            )
         )
     if caller.role == "admin":
         _require_admin(session, user_id)
         return
     if caller.id != donation.donor_id:
         # Do not reveal that another donor's donation exists.
-        raise MatchingNotFoundError("Donation not found.")
+        raise MatchingNotFoundError(t("Donation not found."))

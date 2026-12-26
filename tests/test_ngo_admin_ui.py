@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
+from sqlalchemy import select
 from streamlit.testing.v1 import AppTest
 
+from database.db import get_session
+from database.models import NgoProfile
 from database.seed import seed_admin
 from services.admin_service import approve_ngo
 from services.auth_service import register_ngo
@@ -48,7 +52,9 @@ def test_verified_ngo_dashboard_shows_tabs_and_safety_notice(test_accounts):
     ngo = _ngo(test_accounts)
     approve_ngo(admin.id, ngo.id)
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Dashboard"
+    at.run()
 
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
@@ -58,6 +64,10 @@ def test_verified_ngo_dashboard_shows_tabs_and_safety_notice(test_accounts):
     body = " ".join(text.value for text in at.markdown)
     assert "NGO activity summary" in body
     assert "Daily capacity" in body
+
+    # Safety notice is shown on the Available donations tab.
+    at.session_state["ngo_verified_tabs"] = "Available donations"
+    at.run()
     assert any("does not certify" in info.value for info in at.info)
 
 
@@ -83,3 +93,38 @@ def test_admin_dashboard_shows_all_tabs_and_never_shows_password_hash(test_accou
     rendered += " ".join(str(getattr(el, "value", "")) for el in at.caption)
     rendered += " ".join(str(el.label) for el in at.expander)
     assert "$2b$" not in rendered
+
+
+def test_verified_ngo_can_edit_own_profile(test_accounts):
+    admin = _admin(test_accounts)
+    ngo = _ngo(test_accounts)
+    approve_ngo(admin.id, ngo.id)
+
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Profile"
+    at.run()
+    assert not at.exception
+
+    next(ti for ti in at.text_input if ti.label == "City").set_value("Mumbai")
+    next(
+        ni for ni in at.number_input if ni.label == "Service area (km)"
+    ).set_value(40.0)
+    next(
+        ni for ni in at.number_input if ni.label == "Daily capacity (portions)"
+    ).set_value(150.0)
+    next(
+        cb for cb in at.checkbox if cb.label == "Accepting donations"
+    ).set_value(False)
+    next(b for b in at.button if b.label == "Save profile").click().run()
+
+    assert not at.exception
+    assert any("Profile updated." in s.value for s in at.success)
+
+    with get_session() as session:
+        profile = session.scalar(
+            select(NgoProfile).where(NgoProfile.user_id == ngo.id)
+        )
+        assert profile.city == "Mumbai"
+        assert profile.service_area_km == Decimal("40.00")
+        assert profile.daily_capacity_portions == Decimal("150.00")
+        assert profile.is_accepting is False

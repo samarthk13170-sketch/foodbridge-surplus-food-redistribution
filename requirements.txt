@@ -1,5 +1,5 @@
 # Web application
-streamlit>=1.52  # 1.52+ needed for st.datetime_input and width="stretch"
+streamlit>=1.58  # 1.58+ needed for st.tabs on_change="rerun" and Tab.open
 
 # Database (PostgreSQL: Supabase PostgreSQL; Neon also works)
 SQLAlchemy>=2.0

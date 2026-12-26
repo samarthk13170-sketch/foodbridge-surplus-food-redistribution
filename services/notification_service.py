@@ -13,6 +13,7 @@ from sqlalchemy import select, update as sql_update, func
 
 from database.db import get_session
 from database.models import Notification, User
+from utils.i18n import t, tf
 
 logger = logging.getLogger(__name__)
 
@@ -89,35 +90,38 @@ def create_notification(
     notification_type = (notification_type or "").strip().lower()
     if not notification_type or notification_type not in VALID_NOTIFICATION_TYPES:
         raise NotificationValidationError(
-            f"notification_type must be one of {VALID_NOTIFICATION_TYPES}"
+            tf(
+                "notification_type must be one of {types}",
+                types=VALID_NOTIFICATION_TYPES,
+            )
         )
 
     title = (title or "").strip()
     if not title:
-        raise NotificationValidationError("title is required.")
+        raise NotificationValidationError(t("title is required."))
 
     message = (message or "").strip()
     if not message:
-        raise NotificationValidationError("message is required.")
+        raise NotificationValidationError(t("message is required."))
 
     if len(title) > 200:
-        raise NotificationValidationError("title must be 200 characters or fewer.")
+        raise NotificationValidationError(t("title must be 200 characters or fewer."))
     if len(message) > 1000:
-        raise NotificationValidationError("message must be 1000 characters or fewer.")
+        raise NotificationValidationError(t("message must be 1000 characters or fewer."))
 
     if not isinstance(user_id, int) or user_id <= 0:
-        raise NotificationValidationError("user_id must be a positive integer.")
+        raise NotificationValidationError(t("user_id must be a positive integer."))
 
     if donation_id is not None and (not isinstance(donation_id, int) or donation_id <= 0):
-        raise NotificationValidationError("donation_id must be a positive integer.")
+        raise NotificationValidationError(t("donation_id must be a positive integer."))
     if allocation_id is not None and (not isinstance(allocation_id, int) or allocation_id <= 0):
-        raise NotificationValidationError("allocation_id must be a positive integer.")
+        raise NotificationValidationError(t("allocation_id must be a positive integer."))
 
     with get_session() as session:
         # The recipient must be an existing user. This gives a clear error
         # instead of a foreign-key failure at flush time.
         if session.get(User, user_id) is None:
-            raise NotificationValidationError("Recipient user not found.")
+            raise NotificationValidationError(t("Recipient user not found."))
 
         # Check for an existing notification with the same event identifiers.
         # Each reference is matched exactly: equal to the value, or NULL when
@@ -188,11 +192,11 @@ def get_user_notifications(
         Notification objects ordered by created_at DESC.
     """
     if not isinstance(user_id, int) or user_id <= 0:
-        raise NotificationValidationError("user_id must be a positive integer.")
+        raise NotificationValidationError(t("user_id must be a positive integer."))
 
     if limit is not None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-            raise NotificationValidationError("limit must be a positive integer.")
+            raise NotificationValidationError(t("limit must be a positive integer."))
 
     with get_session() as session:
         statement = select(Notification).where(Notification.user_id == user_id)
@@ -214,7 +218,7 @@ def get_user_notifications(
 def get_unread_notification_count(user_id: int) -> int:
     """Return the authenticated user's unread notification count."""
     if not isinstance(user_id, int) or user_id <= 0:
-        raise NotificationValidationError("user_id must be a positive integer.")
+        raise NotificationValidationError(t("user_id must be a positive integer."))
 
     with get_session() as session:
         count = session.scalar(
@@ -249,9 +253,9 @@ def mark_notification_read(notification_id: int, user_id: int) -> bool:
     Returns False when the notification does not belong to the user.
     """
     if not isinstance(notification_id, int) or notification_id <= 0:
-        raise NotificationValidationError("notification_id must be a positive integer.")
+        raise NotificationValidationError(t("notification_id must be a positive integer."))
     if not isinstance(user_id, int) or user_id <= 0:
-        raise NotificationValidationError("user_id must be a positive integer.")
+        raise NotificationValidationError(t("user_id must be a positive integer."))
 
     with get_session() as session:
         notification = session.scalar(
@@ -277,7 +281,7 @@ def mark_all_notifications_read(user_id: int) -> int:
     Returns the number of notifications that were updated.
     """
     if not isinstance(user_id, int) or user_id <= 0:
-        raise NotificationValidationError("user_id must be a positive integer.")
+        raise NotificationValidationError(t("user_id must be a positive integer."))
 
     with get_session() as session:
         result = session.execute(

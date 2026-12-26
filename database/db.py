@@ -28,8 +28,11 @@ def get_engine() -> Engine:
         pool_pre_ping=True,
         # Recycle connections older than 5 minutes.
         pool_recycle=300,
-        pool_size=5,
-        max_overflow=5,
+        # Increase pool size for Streamlit's frequent reruns.
+        pool_size=10,
+        max_overflow=10,
+        # Wait up to 30 seconds for a connection from the pool.
+        pool_timeout=30,
         connect_args={
             "connect_timeout": 10,
             "application_name": "foodbridge",

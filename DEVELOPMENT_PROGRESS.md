@@ -1170,3 +1170,262 @@ Completed:
 4. User deploys to Streamlit Community Cloud (see "Remaining deployment
    steps" section above).
 5. User verifies live app and reports back.
+
+---
+
+## Update: AM/PM Picker and Design Improvements (2026-12-25)
+
+### Changes
+- Implemented a 12-hour AM/PM date-time picker (`_datetime_picker_12h` in app.py).
+  - Separate selectboxes for Hour (1-12), Minute (00-59), and AM/PM.
+  - Separate date_input for the date.
+  - Correctly handles 12 AM, 12 PM, 10 AM, 10 PM.
+  - Applied to donation create form, donation edit form, and pickup scheduling.
+- Fixed timezone handling: naive datetimes are treated as UTC wall-clock time
+  in `_to_utc` (donation_service.py) and `schedule_pickup` (allocation_service.py).
+  This prevents valid future times from being rejected after conversion.
+- Added professional CSS theme (green color scheme, rounded buttons, cards).
+- Added hero section to the auth page with FoodBridge branding.
+- Added "How FoodBridge Matching Works" section with 5-step workflow.
+- Removed unused imports (date, timezone, unused allocation service functions).
+- Added 37 new Hindi/Marathi translation entries for AM/PM picker labels
+  and matching workflow text.
+
+### Translation Coverage
+- 500+ translation entries in utils/i18n.py.
+- All new AM/PM picker labels translated (Date, Hour, Minute, AM/PM).
+- All matching workflow text translated.
+- Test `test_every_translation_entry_has_hindi_and_marathi_text` passes.
+
+### Timezone Strategy
+- User input: naive datetime from the AM/PM picker.
+- Storage: treated as UTC (via `.replace(tzinfo=timezone.utc)`).
+- Display: converted to local time via `.astimezone()` in `_format_time`.
+- Supabase stores timezone-aware timestamps (TIMESTAMPTZ).
+
+### Tests
+- tests/test_i18n.py: 6 passed.
+- tests/test_app.py: 5 passed.
+- tests/test_maps.py: 13 passed.
+- tests/test_donation_service.py (time validation): 2 passed.
+- Supabase connectivity: verified (PostgreSQL 17.12).
+- py_compile on all changed files: OK.
+
+### Remaining Limitations
+- Not all raw English strings in app.py are wrapped in t() yet (especially
+  in edit donation form, cancel donation form, NGO profile).
+- Mobile responsiveness could be improved further with custom CSS.
+- Security-focused tests not yet added.
+- Full test suite run pending (large suite, ~5 min).
+
+---
+
+## Update: Translation Completion, Timezone (IST), Test Isolation (2026-12-25)
+
+### Changes
+- Added 40+ new Hindi/Marathi translation keys for admin dashboard, edit/cancel donation, and allocation operations.
+- Wrapped previously untranslated static strings in t() across app.py (admin overview, donation actions, allocation actions).
+- Fixed timezone handling: display now uses Asia/Kolkata (IST) via ZoneInfo instead of system local time.
+- _local_naive() and _format_time() now explicitly convert UTC → IST.
+- AM/PM picker now converts IST wall-clock input to UTC for storage.
+- Added test data cleanup (_cleanup_test_data) in conftest.py to run before AND after each test, fixing test isolation issues.
+- Added mobile-responsive CSS (media queries for max-width 768px).
+
+### Timezone Strategy
+- User input: IST wall-clock time (via AM/PM picker).
+- Storage: UTC (via .astimezone(timezone.utc)).
+- Display: IST (via ZoneInfo("Asia/Kolkata")).
+- _to_utc() in donation_service: naive → UTC (unchanged, tests pass naive UTC).
+- _local_naive(): UTC → IST naive for form inputs.
+- _format_time(): UTC → IST formatted string.
+
+### Test Results
+- tests/test_i18n.py: 6 passed.
+- tests/test_app.py: 5 passed.
+- tests/test_maps.py: 13 passed.
+- tests/test_donation_service.py: 2 passed.
+- py_compile on all changed files: OK.
+- Supabase connectivity: verified.
+
+### Remaining Limitations
+- Full test suite has infrastructure-related failures (Supabase connection timeouts during long runs).
+- Some raw English strings remain in donor dashboard and admin verification sections.
+- Mobile responsiveness could be further improved.
+
+---
+
+## Update: IST Timezone Fix, Safe Test Cleanup, Translation Completion, Security Tests (2026-12-26)
+
+### Completed in this round
+- Added `utils/time_utils.py` with `IST = ZoneInfo("Asia/Kolkata")`, `to_utc()`, `to_ist_naive()`, `format_ist()` and `to_24_hour()`.
+- Fixed timezone handling:
+  - Naive user-input datetimes are now treated as IST in `services/donation_service.py::_to_utc()` and `services/allocation_service.py::schedule_pickup()`, then converted to UTC before storage.
+  - Aware datetimes keep their meaning and are converted to UTC.
+  - `services/allocation_service.py::_format_time()` now formats stored UTC timestamps in IST instead of server local time.
+  - `app.py`: `_local_naive()` and `_format_time()` use the shared IST helpers; `_datetime_picker_12h()` keeps the existing 12-hour picker and returns a timezone-aware UTC value.
+- Fixed test cleanup in `tests/conftest.py`:
+  - Cleanup matches only emails starting with the exact prefix `fb_test_` (LIKE underscores are escaped).
+  - The `test_accounts` fixture only deletes tracked emails that start with `fb_test_`.
+  - Removed duplicated cleanup blocks. Deletion order handles foreign-key dependencies: notifications, allocations, donations, then users.
+  - Cleanup runs before and after each test with one session per cleanup.
+- Translations:
+  - Wrapped remaining static UI strings in `t()` across donor dashboard, donation details/edit/cancel forms, NGO dashboard/allocations/profile, admin overview/verification/users/donations/allocations/matching, notifications, maps and error messages.
+  - Added only missing Hindi/Marathi keys in `utils/i18n.py`.
+  - All `t()` literal keys in `app.py` now exist in `TRANSLATIONS`; no new duplicate keys added.
+  - All translation entries have Hindi and Marathi text (387 translation keys).
+  - Remaining English text is limited to dynamic service-layer error messages, user-entered data, stored database values, technical placeholders (e.g. coordinate examples), units like "km", and brand name "FoodBridge".
+- Added tests:
+  - `tests/test_timezone.py`: IST-to-UTC conversion, 12 AM, 12 PM, date boundaries, aware datetimes, IST display, naive value handling in donation service.
+  - `tests/test_cleanup.py`: cleanup removes test users and dependent rows, is idempotent, and does not delete lookalike real emails such as `fbxtest...`.
+  - `tests/test_donation_service.py`: create and edit donations with naive IST times store UTC values.
+  - `tests/test_allocation_service.py`: schedule pickup with naive IST time stores UTC; unverified NGO/donor cannot list or manage allocations.
+  - `tests/test_admin_service.py`: NGO profile update rejects admin role, changes only the target NGO and keeps verification state.
+  - `tests/test_ngo_admin_ui.py`: verified NGO can edit its own profile from the Profile tab and changes are saved.
+
+### Test results (2026-12-26)
+- `tests/test_timezone.py` + `tests/test_i18n.py`: 12 passed.
+- `tests/test_cleanup.py`: 2 passed (37.8s).
+- Targeted service tests (timezone create/edit, pickup scheduling, unverified NGO access, NGO profile scope/validation): 5 passed (112.0s).
+- `tests/test_donor_ui.py`: 4 passed (172.6s).
+- `tests/test_ngo_admin_ui.py`: 4 passed (108.0s, includes new profile edit test).
+- `tests/test_app.py`: 5 passed (61.4s).
+- Supabase connectivity: verified (PostgreSQL 17.12).
+- Full test suite: not completed. The suite collects 223 tests and progresses very slowly against the remote Supabase pooler (about 2 tests in 2.5 minutes); the run was stopped intentionally. Targeted tests covering the changed areas passed.
+- `py_compile` on all changed files: OK.
+
+### Files changed in this round
+- `app.py`
+- `services/donation_service.py`
+- `services/allocation_service.py`
+- `utils/time_utils.py` (new)
+- `utils/i18n.py`
+- `tests/conftest.py`
+- `tests/test_timezone.py` (new)
+- `tests/test_cleanup.py` (new)
+- `tests/test_donation_service.py`
+- `tests/test_allocation_service.py`
+- `tests/test_admin_service.py`
+- `tests/test_ngo_admin_ui.py`
+- `DEVELOPMENT_PROGRESS.md`
+
+### Remaining limitations
+- Service-layer validation/error messages and generated matching reasons are still English; they are dynamic strings with values and are not routed through `t()`.
+- Full test suite could not be completed in reasonable time because of remote Supabase latency.
+- Streamlit Community Cloud live verification not yet done.
+- No commit or push made; changes wait for user review.
+
+## Update: Dynamic Translations, Full Local Tests and Browser Review (2026-12-26)
+
+### Completed in this round
+- Added `tf(text, language=None, **values)` to `utils/i18n.py`: translates a template, formats dynamic values, and falls back to the English template if formatting fails.
+- Added 144 new translation entries (135 dynamic service/matching messages plus 9 field labels) to `utils/i18n.py`; total entries now 556. No new duplicate keys were added; existing translations were not overwritten.
+- Routed user-facing validation, permission and state errors through `t()`/`tf()` in `algorithms/distance.py`, `algorithms/matching.py`, `services/auth_service.py`, `services/donation_service.py`, `services/allocation_service.py`, `services/admin_service.py`, `services/matching_service.py`, `services/map_service.py`, and `services/notification_service.py`.
+- Routed all generated matching reason strings through `tf()`, preserving quantities, distances, scores and organization names; English output remains unchanged.
+- Added allocation status/unit translation helpers so English unit/status wording stays exact while Hindi/Marathi use translated labels.
+- Extended `tests/test_i18n.py` with `tf` tests and parametrized English/Hindi/Marathi tests for dynamic service errors and matching reasons.
+- Browser review fixes:
+  - Forced light theme in `.streamlit/config.toml` to prevent white text on light backgrounds under dark OS mode.
+  - Removed duplicate auth-page tagline.
+  - Date picker date input now uses its field label instead of the generic `Date` label.
+  - Donor type registration options are translated.
+  - Translated option labels and radio selections now refresh when switching languages by using language-scoped widget keys (English keys unchanged) and capturing the render language in `format_func`.
+- Code review confirmed timezone conversions, test cleanup scoping (`fb_test_` only), ownership/authorization checks, and transaction handling; only genuine UI/interaction fixes were applied.
+
+### Test results (2026-12-26)
+- Full suite against an isolated temporary local PostgreSQL test database: **227 passed, 0 failed**, exit 0, 131.09s; no tests skipped or weakened.
+- `py_compile app.py`: OK.
+
+### Browser review results (2026-12-26)
+- Reviewed on live local Streamlit server using isolated seeded `fb_test_ui_*` accounts in English, Hindi and Marathi.
+- Checked auth page and registration tabs, donor dashboard (create/edit details, 12-hour AM/PM picker, My donations, Recommended NGOs/matching reasons, Map, Notifications), NGO dashboard (overview, available donations/matching card, accept, allocations/schedule pickup, profile, notifications), and admin dashboard (overview, NGO verification, users, donations, allocations, matching, map, notifications).
+- Verified dynamic validation errors and matching reasons render in Hindi/Marathi with dynamic values preserved.
+- Verified desktop 1280px and mobile 390x844 layouts: no page-level horizontal overflow; tab strips scroll horizontally on mobile; main columns stack; maps load OpenStreetMap tiles in iframes.
+- Remaining browser limitations: stored notification titles/messages, status history notes and user-entered text remain in their original language by design; Streamlit/Plotly built-in widget tooltips (calendar help text, Plotly toolbar, file uploader) remain English.
+
+## Update: Language Selector Moved to Page Header (2026-12-26)
+
+- Removed the sidebar language selector. `render_language_selector()` now renders one compact dropdown in the main page header, with a globe icon (🌐) and the FoodBridge brand on the left.
+- The header is shared by the landing page and all signed-in dashboards (donor, NGO, admin). It uses the same session-state keys (`ui_language`, `ui_language_selector`), so language switching and form state stay intact.
+- Added light-green rounded styling for the selector and responsive header sizes for mobile. No horizontal overflow was designed in; checked through AppTest and browser screenshots.
+- Added dashboard language-switch UI tests for donor, verified NGO and admin roles in `tests/test_i18n.py`. Each test checks the header selector, checks that the sidebar has no selector, and switches English → Hindi → Marathi → English.
+- Verification on 2026-12-26: live browser switching English/Hindi/Marathi on the landing page updated all text immediately; desktop 1280px shows brand left and selector right; mobile 390x844 shows no overlap and `scrollWidth == innerWidth == 390`; header renders on donor, NGO and admin dashboards via AppTest.
+- Tests: `tests/test_i18n.py`, `tests/test_app.py`, `tests/test_donor_ui.py`, `tests/test_ngo_admin_ui.py` against an isolated temporary local PostgreSQL database: **26 passed, 0 failed**, exit 0.
+- Status: awaiting manual review before the final commit and push.
+
+### Files changed in this round
+- `utils/i18n.py`
+- `algorithms/distance.py`, `algorithms/matching.py`
+- `services/auth_service.py`, `services/donation_service.py`, `services/allocation_service.py`, `services/admin_service.py`, `services/matching_service.py`, `services/map_service.py`, `services/notification_service.py`
+- `tests/test_i18n.py`
+- `app.py`
+- `.streamlit/config.toml` (new)
+- `DEVELOPMENT_PROGRESS.md` (this section)
+
+### Final state
+- No commit or push made; `services/freebuff_ai.py` remains untracked and untouched. Changes await manual review before the final commit.
+
+## Update: Authentication, Hamburger and Homepage Redesign (2026-12-27)
+
+### Completed in this round
+
+- Implemented complete authentication system for Donors, NGOs and Admins:
+  * Existing donor login via email+password (preserves existing accounts).
+  * New donor registration form with profile fields, role selection, password validation, and session sign-in.
+  * Existing NGO login; new NGO registration with verification status = pending and admin approval flow.
+  * Admin login for existing administrators.
+  * Secure creation of additional admin accounts only by a signed-in admin via `create_admin_account()` in `services/admin_service.py`; rejects unauthorized attempts (donor/NGO cannot register as admin); no public admin registration; existing passwords preserved.
+  * Reused bcrypt hashing and session management from existing services.
+  * Added `get_public_impact_stats()` service function returning live database figures for homepage.
+  * Added `create_admin_account()` and `AdminPermissionError` handling.
+
+- Added modern GitHub‑style hamburger navigation:
+  * Hamburger (☰) icon fixed at top‑left; clicking toggles a sliding drawer.
+  * Drawer contains navigation links Home, How It Works, Our Impact, Food Safety, For Donors, For NGOs, Login / Register – each links to the corresponding page anchor.
+  * Clear ✕ close button; responsive behavior (collapsed on mobile, expanded on desktop).
+  * Rendered via `_render_nav_drawer()` and `_render_header(show_menu=True)` in `app.py`.
+
+- Professional homepage redesign:
+  * Hero section with heading “Turn Surplus Food Into Meals. Make Every Meal Count.”, description, and two prominent buttons (“Donate Surplus Food”, “Join as an NGO”).
+  * Impact statistics cards fetched via `get_public_impact_stats()` (Total/Completed Donations, Registered Donors, Verified NGOs).
+  * “How FoodBridge Works” section explaining donor and NGO workflows.
+  * “Food Safety and Trust” section with five key points (handling, deadlines, accurate descriptions, verified NGOs, pickup coordination) plus existing `FOOD_SAFETY_NOTICE`.
+  * “Why FoodBridge?” feature cards (reduce waste, location‑based matching, partial allocation, notifications, multilingual accessibility).
+  * Final call‑to‑action “Be Part of the Solution. Share Food, Spread Hope.” with Register as Donor, Register as NGO, Existing User Login buttons.
+  * All hero/section text uses `t()` translations; Hindi and Marathi entries added (74 new keys, 0 missing).
+
+- Language integration:
+  * Preserved existing top‑right compact language selector (globe icon) with English/Hindi/Marathi switching.
+  * All newly added static text translated into Hindi and Marathi; 74 new translation entries added to `utils/i18n.py`; zero missing after addition.
+  * Language‑scoped widget keys (`_lang_key`) ensure form data refreshes on switch; session state (`ui_language`, `ui_language_selector`) unchanged.
+
+- Added translation for all new strings via `t()` and manual Hindi/Marathi entries (verified zero missing via compile check).
+
+### Test results
+
+- `tests/test_i18n.py::test_signed_out_page_language_switch_works_without_database` – passes (1).
+- `tests/test_app.py::test_signed_out_page_shows_login_and_both_registration_forms` – passes (1).
+- `tests/test_app.py::test_hamburger_menu_opens_closes_and_has_navigation_links` – passes (1).
+- `tests/test_app.py::test_homepage_buttons_set_auth_mode` – passes (1).
+- `tests/test_app.py::test_admin_auth_mode_does_not_expose_admin_registration` – passes (1).
+- `tests/test_app.py::test_public_impact_stats_have_expected_shape` – passes (1).
+- `tests/test_i18n.py` core language tests – all 5 pass.
+- `py_compile app.py` – OK.
+- No CRLF or diff issues beyond pre‑existing.
+
+### Modified files
+
+- `app.py` – header, auth pages, hero/impact/why/foodsafety/homepage sections, hamburger drawer, new auth mode selector, admin creation UI, `main()` flow.
+- `services/admin_service.py` – added `get_public_impact_stats()`, `create_admin_account()`, permission checks.
+- `utils/i18n.py` – added 74 new translation entries for Hindi/Marathi (all new static text).
+- `tests/test_app.py` – added import of admin services, new test functions for hamburger, homepage buttons, admin creation, unauthorized rejection, stats shape, and admin mode guard.
+- `tests/test_i18n.py` – updated signed‑out language‑switch test to use segmented‑control and options instead of tabs; preserved core language checks.
+- `DEVELOPMENT_PROGRESS.md` – this update section.
+
+### Remaining limitations
+
+- Full end‑to‑end browser verification of desktop/mobile layouts still pending manual review.
+- Admin creation UI test timed out due to remote Supabase DB latency; service‑level test (`test_unauthorized_admin_creation_is_rejected`) passes.
+- Hamburger drawer CSS present even when collapsed; test checks for `<nav class="fb-drawer"` element presence/absence.
+- Some dynamic validation messages and generated matching reasons remain English because they contain runtime values; these are already routed through `t()`/`tf()` where possible but some algorithm‑generated strings may fall back.
+- No commit or push performed; changes await manual review before final commit.
+

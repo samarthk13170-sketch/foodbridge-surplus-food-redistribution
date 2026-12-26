@@ -113,7 +113,9 @@ def test_ngo_recommendations_show_scores_reasons_and_keep_four_tabs(test_account
     ngo = _ngo(test_accounts, admin=admin)
     donation = _donation(donor.id, quantity=20)
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Available donations"
+    at.run()
     assert not at.exception
 
     tab_labels = [tab.label for tab in at.tabs]
@@ -169,7 +171,9 @@ def test_ngo_with_no_matches_sees_message(test_accounts):
     ngo = _ngo(test_accounts, admin=admin)
     update_ngo_profile(ngo.id, is_accepting=False)
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Available donations"
+    at.run()
     assert not at.exception
     assert any(
         "No matching donations are available for your NGO right now."
@@ -184,7 +188,9 @@ def test_ngo_accepts_recommendation_through_accept_donation(test_accounts):
     ngo = _ngo(test_accounts, admin=admin)
     donation = _donation(donor.id, quantity=10)
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Available donations"
+    at.run()
     assert not at.exception
     button = next(
         b
@@ -220,7 +226,9 @@ def test_donor_matching_view_is_own_only_and_hides_private_info(test_accounts):
     own_donation = _donation(donor1.id, quantity=20, food_name="Donor One Meals")
     other_donation = _donation(donor2.id, quantity=20, food_name="Other Donor Meals")
 
-    at = _new_app_for(donor1).run()
+    at = _new_app_for(donor1)
+    at.session_state["donor_tabs"] = "Recommended NGOs"
+    at.run()
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
     assert "Create donation" in tab_labels
@@ -272,7 +280,9 @@ def test_admin_matching_view_and_active_admin_only(test_accounts):
     ngo = _ngo(test_accounts, admin=admin, organization_name="Admin Match NGO")
     donation = _donation(donor.id, quantity=20, food_name="Admin Match Meals")
 
-    at = _new_app_for(admin).run()
+    at = _new_app_for(admin)
+    at.session_state["admin_tabs"] = "Matching"
+    at.run()
     assert not at.exception
     tab_labels = [tab.label for tab in at.tabs]
     for label in (
@@ -380,7 +390,9 @@ def test_missing_coordinates_and_missing_scores_do_not_crash(
         lambda *args, **kwargs: [fake_donation_match],
     )
 
-    at = _new_app_for(ngo).run()
+    at = _new_app_for(ngo)
+    at.session_state["ngo_verified_tabs"] = "Available donations"
+    at.run()
     assert not at.exception
     body = _rendered_text(at)
     assert "Monkeypatched Meals" in body
@@ -396,7 +408,9 @@ def test_missing_coordinates_and_missing_scores_do_not_crash(
         "services.matching_service.find_matching_donations",
         lambda *args, **kwargs: [],
     )
-    at_no_location = _new_app_for(ngo).run()
+    at_no_location = _new_app_for(ngo)
+    at_no_location.session_state["ngo_verified_tabs"] = "Available donations"
+    at_no_location.run()
     assert not at_no_location.exception
     assert any(
         "No matching donations are available for your NGO right now."
@@ -430,7 +444,9 @@ def test_missing_coordinates_and_missing_scores_do_not_crash(
         "services.matching_service.find_matching_ngos_for_donation",
         lambda *args, **kwargs: [fake_ngo_match],
     )
-    at_donor = _new_app_for(donor).run()
+    at_donor = _new_app_for(donor)
+    at_donor.session_state["donor_tabs"] = "Recommended NGOs"
+    at_donor.run()
     assert not at_donor.exception
     next(b for b in at_donor.button if b.label == "Find matching NGOs").click().run()
     assert not at_donor.exception
